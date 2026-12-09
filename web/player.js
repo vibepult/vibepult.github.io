@@ -32,14 +32,19 @@ const blank = () => { document.body.hidden = true; };
 if (LOCAL || localStorage.relayToken) document.body.hidden = false; else blank();
 // The mastering chain (mastering.js) sits between the decks and the volume. Always, since 2026-11-06: heard better on
 // three Party pairs offline and not worse live. `p=master:0` plays the plain path, one reload apart,
-// for an A/B by ear. Read once at load, like the token.
-const MASTERED = !(frag.get("p") || "").split(",").includes("master:0");
+// for an A/B by ear. Read once at load, like the token. Its two live controls, Bass and the width half of Space, are
+// bass() and space() below, moved by the v2 board; `p=bass:100,space:0` pins them, board values 0 to 100, and
+// the pin wins over the strips.
+const PINS = Object.fromEntries((frag.get("p") || "").split(",").map((kv) => kv.split(":")));
+const MASTERED = PINS.master !== "0";
 
 let ctx, master, input, url, onstatus, deck, fading; // input: the chain or the volume; deck: the one steered and heard; fading: the old one on its way out
+let chain = null; // the mastering chain's live controls (mastering.js), null on the plain path
+const live = {}; // bass and space as last set: a move before the first Play lands when the chain is made
 let pending = null; // the connect in flight: a second Play waits on it instead of opening a second deck (2026-11-02)
 let opening = null; // the cross in flight: a second cross() before the ack waits on it instead of opening a third deck
 const stats = { gaps: 0, played: 0 };  // played: seconds of audio scheduled since PLAY
-const last = { playing: false };  // prompts, config, playing: what a reconnect replays
+const last = { playing: false };  // board or prompts and config, playing: what a reconnect replays
 let delay = 1000;  // reconnect backoff, 1 s doubling to 30 s
 
 // Must run from a user gesture (PLAY): browsers block audio before one. The Fly relay cold-starts on the first Play,
@@ -51,7 +56,8 @@ export function connect(relay, status) {
     ctx = new AudioContext({ sampleRate: RATE });
     master = ctx.createGain();
     master.connect(ctx.destination);
-    input = MASTERED ? mastering(ctx, master) : master; // the volume last: the knob must not drive the limiter
+    input = MASTERED ? (chain = mastering(ctx, master)).input : master; // the volume last: the knob must not drive the limiter
+    for (const [k, v] of Object.entries(live)) chain?.[k](v);
   }
   ctx.resume();
   url = relay; onstatus = status;
@@ -88,8 +94,8 @@ function open() {
 }
 
 // The relay went away mid-play (the Fly machine restarted, the network blinked): open a new deck after the backoff
-// and replay prompts, config and play. Audio already scheduled on the old deck plays out meanwhile. Stops on
-// STOP, on a token or cap refusal, or when cross() opened a deck in the meantime.
+// and replay the last board (v2, #133), or prompts and config, with play. Audio already scheduled on the old deck
+// plays out meanwhile. Stops on STOP, on a token or cap refusal, or when cross() opened a deck in the meantime.
 async function reconnect() {
   const was = deck;
   await new Promise((r) => setTimeout(r, delay));
@@ -101,10 +107,11 @@ async function reconnect() {
     return reconnect();
   }
   delay = 1000;
-  send({ prompts: last.prompts, config: last.config, control: "play" });
+  send(last.board ? { board: last.board, control: "play" } : { prompts: last.prompts, config: last.config, control: "play" });
 }
 
 export function send(frame) {
+  if (frame.board) last.board = frame.board;
   if (frame.prompts) last.prompts = frame.prompts;
   if (frame.config) last.config = frame.config;
   if (["play", "pause", "stop"].includes(frame.control)) last.playing = frame.control === "play";
@@ -151,6 +158,11 @@ function fade(at) {
 export const isOpen = () => deck?.ws.readyState === WebSocket.OPEN;
 export const isConnecting = () => pending !== null;
 export const volume = (v) => { if (master) master.gain.value = v; };
+// Bass and Space's width: the chain's two exact controls, a board value 0 to 100 each. A move ramps the chain
+// and nothing else: no deck, nothing to the relay. Silent on the plain path.
+export const bass = (v) => { live.bass = v; chain?.bass(v); };
+export const space = (v) => { live.space = v; chain?.space(v); };
+for (const [k, f] of [["bass", bass], ["space", space]]) if (PINS[k] && Number.isFinite(+PINS[k])) f(+PINS[k]);
 // The page shows this and sends it to the relay every 30 s as a stats frame: a replay then shows gaps and double decks.
 export const status = () => ({ ...stats, buffered: deck?.live ? Math.max(0, deck.nextStart - ctx.currentTime) : 0,
   decks: [deck, fading].filter((d) => d?.live).length });

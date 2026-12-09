@@ -12,8 +12,9 @@ class WS {
   pcm(seconds) { this.onmessage({ data: new ArrayBuffer(seconds * 48000 * 4) }); }
 }
 const node = (extra = {}) => ({ ...extra, to: [], connect(n, o = 0, i = 0) { this.to.push([n, o, i]); }, disconnect() {} });
-const gain = () => node({ gain: { value: 1, setValueCurveAtTime: (c, at, dur) => curves.push({ edge: c[0], at, dur }) } });
-const param = (...keys) => Object.fromEntries(keys.map(k => [k, {}]));
+const target = { setTargetAtTime(v) { this.target = v; } }; // a ramped move lands here
+const gain = () => node({ gain: { value: 1, ...target, setValueCurveAtTime: (c, at, dur) => curves.push({ edge: c[0], at, dur }) } });
+const param = (...keys) => Object.fromEntries(keys.map(k => [k, { ...target }]));
 globalThis.WebSocket = WS;
 globalThis.location = { hostname: 'pages.test', hash: '#a=1&token=sekret', pathname: '/v2.html', search: '' };
 globalThis.localStorage = {};
@@ -36,6 +37,7 @@ globalThis.AudioContext = class {
 };
 mock.timers.enable({ apis: ['setTimeout'] });
 const player = await import('./player.js');
+const { MASTERING, makeup } = await import('./mastering.js');
 
 test('cross: the new deck fades in when its first chunk is scheduled, then the old deck closes', async () => {
   const seen = [];
@@ -180,23 +182,77 @@ test('the deck bus feeds the chain, which ends in the ceiling, then the volume; 
   const seen = new Set(), walk = n => { if (seen.has(n)) return; seen.add(n); for (const [m] of n.to ?? []) walk(m); };
   const entry = main.created.find(n => n.kind === 'splitter');
   walk(entry);
-  assert.deepEqual([...seen].map(n => n.kind).filter(Boolean).sort(), ['biquad', 'biquad', 'destination', 'limiter', 'merger', 'shaper', 'splitter']); // the side high-pass, the presence peak, the limiter, the ceiling, out
+  assert.deepEqual([...seen].map(n => n.kind).filter(Boolean).sort(), ['biquad', 'biquad', 'biquad', 'destination', 'limiter', 'merger', 'shaper', 'splitter']); // the side high-pass, the presence peak, the low shelf, the limiter, the ceiling, out
   const limiter = main.created.find(n => n.kind === 'limiter');
   assert.deepEqual([limiter.threshold.value, limiter.knee.value, limiter.ratio.value], [-3, 0, 20]);
   const shaper = main.created.find(n => n.kind === 'shaper');
   assert.equal(shaper.to[0][0].to[0][0].kind, 'destination'); // ceiling -> volume -> destination
   assert.ok(shaper.curve.every(v => Math.abs(v) < 1) && Math.abs(shaper.curve[1536] + 0.5) < 0.01); // under full scale everywhere, identity at -6 dBFS (x = -0.5 is at 3/8 of the table)
   assert.ok(main.created.filter(n => n.gain && n.to[0]?.[0] === entry).length >= 1); // the deck buses
+  // Bass and Space: the shelf's gain and its makeup, the side gain, ramped to the travel's ends; nothing sent
+  const shelf = main.created.find(n => n.kind === 'biquad' && n.type === 'lowshelf'), hold = shelf.to[0][0], side = main.created.find(n => n.gain && n.to[0]?.[0]?.type === 'highpass');
+  const sent = sockets.map(s => s.sent.length);
+  const [lo, hi] = MASTERING.travel.bass, [near, far] = MASTERING.travel.side, rest = (near + far) / 2, dB = p => 20 * Math.log10(p.target);
+  player.bass(100); player.space(100);
+  assert.equal(shelf.gain.target, hi);
+  assert.ok(Math.abs(dB(hold.gain) - makeup(hi, MASTERING.bass.share)) < 1e-9); // the makeup holds the level
+  assert.ok(makeup(hi, MASTERING.bass.share) < 0 && makeup(hi, MASTERING.bass.share) > -hi / 2); // some of the boost, by ear less than half
+  assert.ok(Math.abs(dB(side.gain) + 20 * Math.log10(2) - far) < 1e-9);
+  player.bass(0); player.space(0);
+  assert.equal(shelf.gain.target, lo);
+  assert.ok(Math.abs(dB(side.gain) + 20 * Math.log10(2) - near) < 1e-9);
+  player.bass(50); player.space(50);
+  assert.equal(shelf.gain.target, 0);
+  assert.equal(hold.gain.target, 1);
+  assert.ok(Math.abs(dB(side.gain) + 20 * Math.log10(2) - rest) < 1e-9 && rest === 6); // today's chain at the middle
+  assert.deepEqual(sockets.map(s => s.sent.length), sent);
   location.hash = '#p=master:0,bpm:130'; localStorage.relayToken = 'sekret';
   const plain = await import('./player.js?plain');
   await plain.connect('ws://x', () => {});
   plain.send({ prompts: [{ text: 'j', weight: 1 }], control: 'play' });
   assert.equal(ctxs.at(-1).created.find(n => n.kind === 'splitter'), undefined); // no chain
   assert.ok(ctxs.at(-1).created.some(n => n.gain && n.to[0]?.[0]?.to?.[0]?.[0]?.kind === 'destination')); // a bus on the volume
+  plain.bass(100); plain.space(100); // silent on the plain path
+});
+
+test('p=bass:N,space:N pins the two controls at load, like master:0', async () => {
+  location.hash = '#p=bass:100,space:0,bpm:130'; localStorage.relayToken = 'sekret';
+  const pinned = await import('./player.js?pinned');
+  await pinned.connect('ws://x', () => {});
+  const shelf = ctxs.at(-1).created.find(n => n.kind === 'biquad' && n.type === 'lowshelf'), side = ctxs.at(-1).created.find(n => n.gain && n.to[0]?.[0]?.type === 'highpass');
+  assert.equal(shelf.gain.target, MASTERING.travel.bass[1]);
+  assert.ok(Math.abs(20 * Math.log10(side.gain.target / 0.5) - MASTERING.travel.side[0]) < 1e-9);
+  assert.ok(ctxs.at(-1).created.some(n => n.kind === 'splitter')); // the chain is on: master was not pinned
+});
+
+test('a Bass or Space move before the first Play lands when the chain is made', async () => {
+  location.hash = '#bpm:130'; localStorage.relayToken = 'sekret';
+  const early = await import('./player.js?early');
+  early.bass(75); early.space(50);
+  await early.connect('ws://x', () => {});
+  const shelf = ctxs.at(-1).created.find(n => n.kind === 'biquad' && n.type === 'lowshelf'), side = ctxs.at(-1).created.find(n => n.gain && n.to[0]?.[0]?.type === 'highpass');
+  assert.equal(shelf.gain.target, MASTERING.travel.bass[1] / 2);
+  assert.ok(Math.abs(20 * Math.log10(side.gain.target / 0.5) - 6) < 1e-9); // the middle of the side's travel is today's +6
 });
 
 test('blank: a page off localhost with no token shows nothing', async () => {
   location.hash = ''; delete localStorage.relayToken;
   await import('./player.js?fresh'); // a second copy of the module, loaded without a token
   assert.equal(document.body.hidden, true);
+});
+
+test('reconnect: a page that sent a board gets the last board replayed with play, and no prompts', async () => {
+  location.hash = ''; localStorage.relayToken = 'sekret'; WS.refuse = undefined;
+  const fresh = await import('./player.js?board'), seen = [];
+  await fresh.connect('ws://x', m => seen.push(m.status));
+  fresh.send({ s: 'a', board: { s: 'a', position: 40, track: 0 }, control: 'play' });
+  const board = { s: 'b', position: 41, track: 1, p: 'seed:7' };
+  fresh.send({ s: 'b', board }); // a steer: the last board
+  const n = sockets.length;
+  sockets.at(-1).close(1006);
+  assert.deepEqual(seen, ['reconnecting']);
+  mock.timers.tick(1000);
+  await new Promise(r => setImmediate(r));
+  assert.equal(sockets.length, n + 1);
+  assert.deepEqual(sockets.at(-1).sent, [{ token: 'sekret' }, { deck: 0, board, control: 'play' }]);
 });

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { skin2, PALETTES, FONTS } from './skins2.js';
 import { SLOTS } from './skins.js';
-import { THEMES, DAY } from './compose.js';
+import { THEMES, DAY } from './board.js';
 
 const decode = u => decodeURIComponent(u.replace(/^data:image\/svg\+xml,/, ''));
 const STOPS = DAY.map((_, k) => k);
@@ -15,7 +15,7 @@ const lum = c => {
 const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + .05) / (y + .05); };
 const family = p => p.font_display.match(/"([^"]+)"/)[1];
 
-test('every theme in compose.js has a palette; an unknown theme is null', () => {
+test('every theme in board.js has a palette; an unknown theme is null', () => {
   assert.deepEqual(Object.keys(PALETTES).sort(), Object.keys(THEMES).sort());
   assert.equal(skin2('nope', 0), null);
 });

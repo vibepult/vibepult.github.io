@@ -118,14 +118,15 @@ function buildStrip(f, n, faderText, onTouch, onUntouch) {
   strip.append(scribble, el('div', { class: 'strip__fader' }, meter, el('div', { class: 'fader' }, ticks, rail)), head, readout); // name and value on top, ON/OFF below
   document.querySelector(`.strips[data-group="${f.group}"] .strips__inner`).append(strip);
 
-  const setValue = v => { ctl.value = Math.round(Math.min(100, Math.max(0, v))); };
+  const unit = f.step || 1; // a notched strip (v2 Change) snaps to its steps, and a key moves one step
+  const setValue = v => { ctl.value = Math.round(Math.min(100, Math.max(0, Math.round(v / unit) * unit))); };
   const fromPointer = e => {
     const r = rail.getBoundingClientRect();
     setValue(100 * (r.bottom - CAP / 2 - e.clientY) / (r.height - CAP));
   };
   const text = () => faderText(f, ctl.value);
   ui.faders[f.id] = { strip, cap, meter, ctl, text, engage: onoff, value };
-  wireSlider({ surface: rail, focus: cap, ctl, readout, text, fromPointer, setValue, min: 0, max: 100, unit: 1,
+  wireSlider({ surface: rail, focus: cap, ctl, readout, text, fromPointer, setValue, min: 0, max: 100, unit,
                onTouch: () => onTouch?.(f.id) });
 }
 

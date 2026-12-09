@@ -141,12 +141,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round
 .band__meta { font-family: var(--font-lcd); font-size: 13px; color: var(--text-2); min-height: 17px; }
 .hint, .message { font-size: 15px; color: var(--text-2); }
 .note { font-size: 12px; letter-spacing: .04em; color: var(--text-3); } /* fine print under the band */
-/* v2: the describe box, a typed day in a sentence or two. Hidden until days get their own screen behind a login;
-   the wiring stays and a d= link still plays. To show it again: display: flex. */
-.describe { display: none; gap: 8px; align-items: stretch; }
-.describe__text { flex: 1; min-height: 44px; padding: 8px 10px; resize: vertical; background: var(--well); border: 1px solid var(--panel-line); border-radius: 6px; color: var(--lcd); font-family: var(--font-lcd); font-size: 13px; }
-.describe__text::placeholder { color: var(--text-3); }
-.describe .next { height: auto; }
 .message p { margin: 0; }
 .message code { display: block; margin-top: 6px; padding: 6px 8px; background: var(--slot); font-family: var(--font-lcd); font-size: 13px; }
 .embed-slot { --player: .7; position: relative; width: 88%; margin: 0 auto; height: calc(152px * var(--player)); background: var(--well); border-radius: 12px; overflow: hidden; } /* narrower and smaller: clear of the U's curve */
@@ -226,6 +220,11 @@ svg { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round
 .strips[data-group="character"] .strip:nth-last-child(-n+2) .tick::before { content: none; }
 .strips[data-group="character"] .strip:nth-last-child(-n+2) .tick::after { content: ""; display: inline-block; width: 6px; height: 2px; background: var(--text-3); margin-left: 3px; vertical-align: middle; }
 .strips[data-group="character"] .strip:nth-last-child(-n+2):hover .tick, .strips[data-group="character"] .strip:nth-last-child(-n+2):focus-within .tick { padding: 1px 0 1px 3px; }
+/* Change and Tempo: no marks; on hover the notch names and the bpm stand right of the fader, clear of the cap. The LED bar stays left. */
+.strips[data-group] .strip:is([data-id="change"], [data-id="tempo"]) .ticks { left: calc(100% + 4px); right: auto; }
+.strips[data-group] .strip:is([data-id="change"], [data-id="tempo"]) .tick { left: 0; right: auto; }
+.strips[data-group] .strip:is([data-id="change"], [data-id="tempo"]) .tick::before, .strips[data-group] .strip:is([data-id="change"], [data-id="tempo"]) .tick::after { content: none; }
+.strips[data-group] .strip:is([data-id="change"], [data-id="tempo"]):is(:hover, :focus-within) .tick { padding: 1px 3px; }
 .scribble { width: 100%; padding: 5px 4px; display: flex; flex-direction: column; gap: 2px; text-align: center; background-color: var(--well); background-image: var(--plate, none); background-blend-mode: overlay; border: 1px solid var(--panel-line); border-radius: 3px; }
 .scribble .lcd { font-size: 15px; }
 .scribble__name { font-size: 12px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -242,7 +241,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round
 .pad:disabled { opacity: .35; cursor: default; }
 
 /* ---------- v2: no bypass (a fader at 50 leaves the day alone), the clock plate, the tweak bank ---------- */
-.console--v2 .onoff:not(.clock) { display: none; }
+.console--v2 .onoff:not(.clock, .go) { display: none; }
+.onoff:disabled { opacity: .4; cursor: default; } /* Change at OFF: no new track, not even by hand */
 .console--v2 .scribble s { text-decoration: none; opacity: .5; margin-right: 4px; font-size: 11px; } /* the fader's offset before what the model hears */
 .clock-plate { padding: 10px 6px; }
 .clock-plate .lcd { font-size: 34px; line-height: 1; }
@@ -250,6 +250,25 @@ svg { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round
 .bank .levers { gap: 0; justify-content: space-between; } /* five levers, slimmer, so the bank is no taller than the strips */
 .bank .lever__head { margin-bottom: 0; }
 .bank .lever__track, .bank .lever__cap { height: 32px; }
+
+/* v2, the board: the ends' words above and below each rail; a hatched zone past the cap where the theme's
+   tracks rest (v2.js sets data-rest and --floor, the day alone's value); the Tempo ticks name their bpm on hover, as every strip; Voices a switch. */
+.console--v2 .strip__fader { padding: 16px 0; } /* v2 only: room for the ends' words */
+.pole { position: absolute; left: 50%; transform: translateX(-50%); z-index: 3; pointer-events: none; white-space: nowrap; font: 700 11px var(--font-lcd); letter-spacing: .04em; text-transform: uppercase; color: var(--text-2); }
+.pole--hi { top: -16px; } .pole--lo { bottom: -16px; }
+.strip[data-rest=low] .pole--lo, .strip[data-rest=high] .pole--hi { color: var(--text-3); text-decoration: line-through; opacity: .6; }
+.capzone { display: none; position: absolute; z-index: 2; left: calc(50% - 12px); width: 24px; pointer-events: none; background: repeating-linear-gradient(135deg, rgba(255,255,255,.10) 0 4px, transparent 4px 8px); }
+.strip[data-rest] .capzone { display: block; }
+.strip[data-rest=low] .capzone { bottom: calc(var(--cap-h) / 2); height: calc((100% - var(--cap-h)) * var(--floor) / 100); border-top: 2px solid var(--accent); }
+.strip[data-rest=high] .capzone { top: calc(var(--cap-h) / 2); height: calc((100% - var(--cap-h)) * (100 - var(--floor)) / 100); border-bottom: 2px solid var(--accent); }
+.strip .lcd small { font-size: .6em; margin-left: 2px; }
+.voices { flex: 0 0 120px; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px 8px; border-left: 1px solid var(--btn); }
+.rocker { display: flex; flex-direction: column; margin-top: 24px; padding: 0; border: 1px solid var(--btn-line); border-radius: 4px; overflow: hidden; background: none; cursor: pointer; }
+.rocker span { padding: 14px 22px; font: 700 12px var(--font-lcd); color: var(--text-3); background: var(--slot); }
+.rocker[aria-checked=true] span:first-child, .rocker[aria-checked=false] span:last-child { background: var(--accent); color: var(--panel); }
+.rocker.is-dim span:first-child { background: color-mix(in srgb, var(--accent) 40%, var(--slot)); color: var(--text); } /* on by a tweak, not by the switch */
+.rocker:focus-visible { outline: 2px solid var(--lcd); outline-offset: 2px; }
+.voices__why { margin: 0; max-width: 110px; text-align: center; font: 11px var(--font-lcd); color: var(--text-2); }
 
 /* ---------- phone and tablet: result pinned on top, then the strips, then everything else (docs/designs/console) ---------- */
 @media (max-width: 1023px) {
@@ -292,6 +311,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round
   @media (min-width: 600px) { .strip { flex-basis: 16.6%; } }
   .strip:nth-child(3n) .readout { left: auto; right: 2px; }
   .strip__fader { min-height: 190px; }
+  .voices { flex: 1 1 100%; flex-direction: row; justify-content: space-between; border-left: 0; border-top: 1px solid var(--btn); } /* v2: Voices a row under the bank */
+  .rocker { flex-direction: row; margin-top: 0; }
+  .rocker span { padding: 10px 18px; }
   .onoff { height: 36px; }
   .readout { max-width: 180px; }
   .strips .tick { pointer-events: none; }

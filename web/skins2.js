@@ -1,9 +1,9 @@
-// v2 theme skins: each theme in compose.js THEMES gets its own palette and its own place, seen at the stop of the day.
+// v2 theme skins: each theme in board.js THEMES gets its own palette and its own place, seen at the stop of the day.
 // Same rules as skins.js (docs/designs/skins.md): tiles are grey overlay, scenes own their colours and borrow the
 // accent for lights, motifs go where the desk does not cover (x < 160 or > 1440, y < 110 or > 790 of 1600 x 900).
 // The scene seed is `${theme}:${stop}`; the tiles are seeded by the theme alone, so the desk keeps its grain all day.
 import { kit } from './skins.js';
-import { THEMES } from './compose.js';
+import { THEMES } from './board.js';
 
 const { hash, rng, between, i, svg, use, grain, relief, mist, blur, vignette, sky, glow, dots, neon, light, SCENE, W, H, corners, faces,
   lcd, matte, carbon, parchment, knurl, diamondPlate, tolex, oak, leather, gold } = kit;

@@ -100,6 +100,6 @@ To add a single band by hand, add an entry to `ingest/pool.yaml` (iTunes, Deezer
 - `docs/designs/poc-24h.md`: the plan this build follows, with decisions and step-0 results.
 - `docs/designs/design-doc.md`: the full product it grows into.
 - `ingest/`: the offline pipeline, configs and check.
-- `web/`: the vibe machine. `compose.js` turns the desk into prompts (no DOM); `player.js` plays the relay's audio; `v2.js` is the page.
+- web/: the vibe machine. v2.js is the page, board.js holds its controls and share link, player.js plays the relay's audio. The prompts are written on the relay's side.
 - `web/metal/`: the metal browser. `engine.js` is the matching logic (no DOM); `console.js` is the UI.
 - `data/`: measured records (`fetch`, `clips`, `bands`) and the sealed ground truth.

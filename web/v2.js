@@ -1,46 +1,69 @@
 // v2 page: the v1 pult (desk.js) with the day on a lever. The theme selector, the day lever (follows the clock until
-// dragged), five tweak levers for the nearest stop, the twelve faders as offsets on the day, the genre word as a
-// readout, the model monitor, and the v1 player for audio. Each theme and stop brings its own skin (skins2.js).
-// Steering lives in compose.js. Cadence as in v1: prompts and no-reset config while dragging, one
-// send per 200 ms; on release, when the tempo step or the rhythm skeleton changed, a second deck starts and cross-fades
-// in (player.js) instead of the context reset's hard cut.
-// With "More LLM help" on, the relay asks Haiku on release and on clock moves, never while dragging;
-// the rule prompt rides along as the fallback. The page never names the model.
+// dragged, or the DEMO clock: an hour of the day every 60 s, playback as usual), five tweak levers for the nearest
+// stop, the board (#112: five feelings and Tempo as offsets on the day, Bass and Change the listener's alone, the
+// Voices switch), the genre word as a readout, the model monitor, and the v1 player for audio. Each theme and stop
+// brings its own skin (skins2.js).
+// The page loads no engine: it sends boards (the share string, where the day stands, the crate's track, the
+// pins) and the relay writes the prompts with compose.js. The relay answers each board with a `screen` frame
+//: the genre word, the day's board and the board heard, the bpm and its ticks, what each feeling says, the
+// struck ends, the tweaks that turn the voices on, `cross`, whether the move needs a second deck, and the board it
+// answers (the relay drops a board that waits when a newer one comes, so the page matches on it). The page draws
+// the rest from its own labels (board.js). Before the first screen the caps stand at the listener's own offsets and
+// the genre word, the bpm and the feeling words are blank.
+// Cadence as in v1: while the socket is open, a drag sends a board at most every 200 ms, a release and a
+// clock step send one each; a screen with `cross` that answers a release or a clock step on a playing page starts a
+// second deck that cross-fades in (player.js) instead of the context reset's hard cut.
+// Every 30 s the relay's ear sends what it heard; the monitor shows it. Nothing steers on it: the closed loop was
+// heard and retired.
 // Every frame up carries `s`, the share string, so the relay logs the desk as it was.
-// The day is a spec (compose.js): the built-in one under the chosen theme, or a typed day the relay stored, `d=` in
-// the hash. The describe box sends the text up; the relay has a model write the spec and the bench check every stop,
-// and the page polls the relay until the day is ready, then reloads on its own link.
+// Typed days are off: a `d=` link plays the built-in day.
+// A stop is a crate of tracks: Reseed steps `track`, and the next caption of the stop's crate plays on the new
+// deck. The Change strip runs it: OFF, CLICK (its NEXT button only), or a new track every 5 down to 1 minute,
+// counted from Play and from each press; `p=reseed:<seconds>` pins the timer.
 import * as player from './player.js';
-import { parseP, formatP, promptKey } from './steer.js';
-import { compose, dayBoard, withFaders, clockPosition, nearestStop, stopPosition, dayStyle, askState, stopTweaks, phrase, builtin, tweakIds, THEMES, DAY, FADERS, IDS, DEADBAND, encodeState, decodeState, beatOf, ramp, RAMP, RAMP_MS } from './compose.js';
+import { MASTERING, at as travel } from './mastering.js';
+import { clockPosition, nearestStop, stopPosition, stopTweaks, builtin, tweakIds, restBoard, THEMES, FADERS, IDS, CHANGE, changeNotch, encodeState, decodeState, parseP, formatP } from './board.js';
 import { $, el, applyAssets, buildLever, buildStepped, buildStrips, interacted, lightMeters, mount, reducedMotion, render, say, ui } from './desk.js';
 import { PALETTES, FONTS, skin2 } from './skins2.js';
 
-const STEER_MS = 200, CLOCK_MS = 30_000, STATS_MS = 30_000, POLL_MS = 10_000;
-const RELAY_HTTP = player.RELAY.replace(/^ws/, 'http'); // the relay answers GET /days/<id> beside the socket
+const STEER_MS = 200, CLOCK_MS = 60_000, STATS_MS = 30_000;
 const hash = () => new URLSearchParams(location.hash.slice(1));
 const writeHash = (k, v) => { const h = hash(); v === null ? h.delete(k) : h.set(k, v); history.replaceState(null, '', '#' + h.toString().replace(/%2B/g, '+')); };
 
-// A typed day, when the hash names one and the relay has it ready; a pending one is followed until it is.
-const dayId = hash().get('d');
-const dayDoc = dayId ? await loadDay(dayId) : null;
-const typed = dayDoc?.status === 'ready' ? dayDoc.spec : null;
-const spec = () => typed ?? builtin(theme);
-const share = () => encodeState({ theme, haiku, position: following ? null : position, board, tweaks }, typed);
+const spec = () => builtin(theme);
+const share = () => encodeState({ theme, position: following ? null : position, board, tweaks });
 
-const shared = decodeState(hash().get('s'), typed), { board, tweaks } = shared;
+const shared = decodeState(hash().get('s')), { board, tweaks } = shared;
 const p = parseP(hash().get('p'));
-let { theme, haiku } = shared;
+let { theme } = shared;
 let position = shared.position, following = position === null;
-if (following) position = clockPosition(spec(), new Date());
-const heard = () => withFaders(day(), board); // the board the model hears
-const now = () => compose(heard(), dayStyle(spec(), position), p, spec()); // what the model gets
-let previous = null, lastAsk = null; // previous: Haiku's last prompts
-const ask = () => askState({ spec: spec(), position, tweaks, heard: heard(), p, previous });
-const askKey = a => JSON.stringify({ ...a, previous: undefined }); // the same state is not asked twice
-let lastConfig = null, playing = false, lastSent = null, lastBpm = null, lastCut = null, steerTimer = 0, filtered = null, shown = null, skinned = null;
-let lastBeat = null, lastPrompts = null, rampTimer = 0; // the rhythm skeleton and the prompts a ramp fades from
+let demo = null; // the DEMO clock: { since: ms of the press, from: ms of the lever's hour today }, null when off
+const DEMO_RATE = 3600_000 / CLOCK_MS; // demo time per real time, so a throttled tab's late tick still lands on time
+let tickTimer = 0, tickAt = 0; // the clock poll and when it next fires: the demo's label counts down to it
+// Where the followed clock puts the day: the wall clock, the demo clock, or null once the lever was dragged.
+const followed = () => following ? clockPosition(spec(), new Date()) : demo ? clockPosition(spec(), new Date(demo.from + (Date.now() - demo.since) * DEMO_RATE)) : null;
+if (following) position = followed();
+let track = 0; // which track of the stop's crate plays: Reseed steps it, a `p=track` pin wins (compose.js, on the relay)
+let screen = null, screenAt = null; // the relay's last screen frame, and the desk it arrived on (`desk()`)
+let ear = null, notes = []; // ear: the relay's last read of the music; notes: the monitor's warning lines
+let playing = false, steerTimer = 0, filtered = null, shown = null, skinned = null;
+// A screen names the board it answers (`board`): the relay replaces a board that waits with the next, so not every
+// board gets one. The page matches on it.
+const keyOf = b => JSON.stringify([b.s, b.position, b.track, b.p || '']);
+let lastSent = null; // the key of the last board sent: its screen turns the lamp, and a live steer that moves nothing skips
+let releaseKey = null; // the key of the last board sent when it was a release or a clock step: its screen may call for a second deck
+let lamping = null; // after a move while playing: 'screen' until its screen comes, then 'chunk' until the audio does
+let screenTheme = null;
 let lastDay = '', glideTimer = 0; // the day board last drawn: when it moves, the caps glide (150 ms, style.css .settling)
+let changedAt = 0; // ms of Play or the last Reseed: the Change timer counts from it, so every track gets its full time
+
+// The day's own board and the board the model hears, from the last screen. Before the first one the day stands at 50,
+// so the caps stand at the listener's own offsets. While the desk has moved since that screen (a drag in flight), the
+// cap adds the listener's offset to the screen's day, as the engine does, so it follows the hand until the next screen.
+const desk = () => JSON.stringify([share(), position]); // what the board heard depends on
+const day = () => screen?.day ?? restBoard();
+const heard = () => screen && screenAt === desk() ? screen.heard
+  : Object.fromEntries(IDS.map(id => [id, Math.max(0, Math.min(100, Math.round(day()[id] + (board[id] ?? 50) - 50)))]));
 
 // The hour a day position stands for: clockPosition inverted, linear between the stops' hours.
 function hourOf(position) {
@@ -48,8 +71,6 @@ function hourOf(position) {
   return stops[i].at + (t - i) * (stops[i + 1].at - stops[i].at);
 }
 const clockText = h => { const m = Math.round(h * 60) % 1440; return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; };
-// The skin's daylight is indexed by the built-in stops (skins2.js): a typed day's stop takes the built-in one nearest its hour.
-const daylight = i => typed ? Math.max(0, DAY.findLastIndex(s => s.at <= typed.stops[i].at)) : i;
 
 // A control on a shared number: the desk drags `value`, the page keeps its own objects (board, tweaks) for the hash.
 const bound = (get, set) => ({ get value() { return get(); }, set value(v) { set(v); }, bypass: false });
@@ -59,48 +80,103 @@ const bound = (get, set) => ({ get value() { return get(); }, set value(v) { set
 document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: FONTS }));
 // A fader cap sits where the model hears the fader; a drag stores the difference to the day as the offset (`board`,
 // 50 leaves the day alone, so an offset past ±50 clips). When the day moves, the caps glide after it. No bypass.
-const day = () => dayBoard(spec(), position, tweaks);
-const data = { faders: IDS.map((id, i) => ({ id, label: FADERS[id].label, group: i < 6 ? 'audio' : 'character', ticks: [] })), packs: PALETTES };
-const state = { faders: Object.fromEntries(IDS.map(id => [id, bound(() => heard()[id], v => { board[id] = Math.max(0, Math.min(100, 50 + v - day()[id])); })])), knobs: {}, switches: {}, selectors: {}, lyrics: [], underground: { value: 0 } };
+// Change is notched: the cap stands on its notch, evenly spaced, and the board stores the notch's `at`. The day
+// never pushes it, and it changes nothing the model hears.
+const NOTCH = 100 / (CHANGE.length - 1);
+const changeTicks = CHANGE.map((n, i) => ({ name: changeText(n), short: n.label, value: i * NOTCH }));
+// The board: the five feelings in the left bank; Tempo, Change and Bass in the right, then the Voices switch.
+// Tempo moves in its 5 bpm steps (0.3 bpm a point) and Bass in 1 dB steps; the Tempo ticks name their bpm (screen).
+const FEELINGS = IDS.filter(id => FADERS[id].kind === 'feeling');
+const SHOWN = [...FEELINGS, 'tempo', 'change', 'bass'];
+const TEMPO_STEP = 50 / 3, BASS_STEP = 100 / (MASTERING.travel.bass[1] - MASTERING.travel.bass[0]);
+const STEP = { tempo: TEMPO_STEP, change: NOTCH, bass: BASS_STEP };
+const TICKS = { change: changeTicks, tempo: [0, 1, 2, 3, 4, 5, 6].map(i => ({ name: '', short: '', value: i * TEMPO_STEP })) };
+// The listener's words: each strip's ends, low then high, and for a feeling what a move toward that end does.
+const POLES = {
+  energy: [['calm', 'a sparser, calmer beat'], ['lively', 'a busier beat']],
+  mood: [['dark', 'darker chords in a minor key'], ['sunny', 'sunny chords in a major key']],
+  presence: [['background', 'loops that sit behind the beat'], ['up front', 'a lead melody out front']],
+  warmth: [['machines', 'drum machines and synths'], ['hands', 'hands on drums, acoustic instruments']],
+  space: [['close', 'dry, close and narrower'], ['dreamy', 'washed in reverb and wider']],
+  tempo: [['slower'], ['faster']], change: [['stay'], ['wander']], bass: [['light'], ['heavy']],
+};
+// The end a theme's tracks sit at (`rest`): a move toward it sends nothing, so the strip does not take one. The cap
+// stands where the day alone puts the feeling; the strip hatches what lies past it. The screen says it, the labels
+// before the first one.
+const restOf = id => (screen && screenTheme === theme ? screen.rest : spec().theme.rest)[id];
+const capped = (id, b) => restOf(id) === 'low' ? Math.max(50, b) : restOf(id) === 'high' ? Math.min(50, b) : b;
+const capBoard = () => { for (const id of FEELINGS) board[id] = capped(id, board[id]); }; // a link or a theme change may hold an offset past the cap
+capBoard();
+const data = { faders: SHOWN.map(id => ({ id, label: FADERS[id].label, group: FADERS[id].kind === 'feeling' ? 'audio' : 'character', ticks: TICKS[id] ?? [], ...(STEP[id] && { step: STEP[id] }) })), packs: PALETTES };
+const state = { faders: Object.fromEntries(FEELINGS.map(id => [id, bound(() => heard()[id], v => { board[id] = capped(id, Math.max(0, Math.min(100, 50 + v - day()[id]))); })])), knobs: {}, switches: {}, selectors: {}, lyrics: [], underground: { value: 0 } };
+// The exact bank's caps stand on the listener's own setting. Tempo's is the offset in whole steps, -3 to +3 at 0 to 100,
+// so a key press is one step wherever the day stands; its ticks name the bpm each step plays with the day's push.
+state.faders.tempo = bound(() => board.tempo, v => { board.tempo = v; });
+state.faders.change = bound(() => Math.round(changeNotch(board.change) * NOTCH), v => { board.change = CHANGE[Math.round(v / NOTCH)].at; });
+state.faders.bass = bound(() => board.bass, v => { board.bass = v; }); // the day never pushes Bass, so the cap is the board
 mount(data, state, { render: renderPage, commit });
 buildStrips(faderText);
-if (!typed) buildStepped('theme', 'Theme', Object.entries(THEMES).map(([v, t]) => ({ v, t: t.label })), () => theme, v => { theme = v; }); // a typed day is its own theme
+for (const id of SHOWN) ui.faders[id].strip.querySelector('.fader').append( // the ends' words; the slider's valuetext says them too
+  el('span', { class: 'pole pole--hi', 'aria-hidden': 'true', text: POLES[id][1][0] }),
+  el('span', { class: 'pole pole--lo', 'aria-hidden': 'true', text: POLES[id][0][0] }),
+  ...(FEELINGS.includes(id) ? [el('div', { class: 'capzone', 'aria-hidden': 'true' })] : []));
+const voices = buildVoices();
+const nextButton = el('button', { class: 'onoff go', id: 'reseed', type: 'button', title: 'A new track now: same board, a new take cross-fades in.', text: 'NEXT' });
+ui.faders.change.strip.querySelector('.strip__head').append(nextButton);
+buildStepped('theme', 'Theme', Object.entries(THEMES).map(([v, t]) => ({ v, t: t.label })), () => theme, v => { theme = v; capBoard(); });
 buildVolume();
-const clockButton = buildDay();
+const [clockButton, demoButton, dayName] = buildDay();
 const stops = spec().stops.map((s, i) => {
   const b = el('button', { class: 'stop', type: 'button', text: s.label, ...(s.hint && { title: s.hint }) });
   b.style.setProperty('--v', stopPosition(spec(), i));
-  b.addEventListener('click', () => { position = Math.round(stopPosition(spec(), i)); following = false; interacted(); render(); commit(); });
+  b.addEventListener('click', () => { position = Math.round(stopPosition(spec(), i)); following = false; demo = null; interacted(); render(); commit(); });
   $('stops').append(b);
   return b;
 });
-$('llm').setAttribute('aria-pressed', String(haiku));
-$('llm').addEventListener('click', () => { haiku = !haiku; $('llm').setAttribute('aria-pressed', String(haiku)); lastAsk = null; commit(true); });
 $('play').addEventListener('click', play);
-$('stop').addEventListener('click', () => { if (player.isOpen()) { send({ control: 'stop' }); playing = false; } });
+$('stop').addEventListener('click', () => { if (player.isOpen()) { player.send({ s: share(), control: 'stop' }); playing = false; lamping = null; } });
 // A listener's verdict with the desk as it was: labelled ground truth for the judges. The lamp line goes with the next chunk.
 $('bad').addEventListener('click', () => { if (!player.isOpen()) return; player.send({ s: share(), mark: 'bad' }); lamp('noted: sounds bad'); });
-// Same board, same prompt, a new take: the last prompts and config on a second deck, cross-faded in. A fresh Lyria
-// session rolls its own seed, so only a pinned `p=seed` needs a new one.
-// With the LLM on, its last prompts go out as they are, no new ask.
-$('reseed').addEventListener('click', () => {
+// Same board, the next track of the crate, a new take, on a second deck cross-faded in. A word without a crate plays
+// its one sound again. A fresh Lyria session rolls its own seed, so only a pinned `p=seed` needs a new one
+//.
+function reseed() {
   if (!playing || !player.isOpen()) return;
-  if (player.status().decks > 1) return lamp('still crossfading');
-  const config = { ...lastConfig, ...(lastConfig.seed !== undefined && { seed: (Math.random() * 2 ** 31) | 0 }) };
-  send({ prompts: (haiku && previous) || lastPrompts, config, control: 'play' }, player.cross);
-});
-$('make').addEventListener('click', describe);
-if (dayId && !typed) dayDoc ? follow(dayId) : lamp('no such day: the built-in plays');
-setInterval(() => {
-  if (!following || clockPosition(spec(), new Date()) === position) return;
-  position = clockPosition(spec(), new Date());
-  render();
-  commit();
-}, CLOCK_MS);
+  track++;
+  send('play', player.cross, p.seed !== undefined ? (Math.random() * 2 ** 31) | 0 : undefined);
+  changedAt = Date.now();
+}
+nextButton.addEventListener('click', () => reseed());
+// Seconds between new tracks: the pin, else the strip's notch; 0 by hand only, null off.
+const changeEvery = () => p.reseed > 0 ? p.reseed : CHANGE[changeNotch(board.change)].every;
+// Twice a second: a new track when the time is up.
+function changeTick() {
+  const every = changeEvery();
+  if (playing && every && Date.now() - changedAt >= every * 1000) reseed();
+  drawChange();
+}
+if (hash().has('d')) lamp('typed days are off: the built-in day plays');
+// Once a minute the day follows its clock: a notch now and then on the wall clock, an hour a tick in the demo, so Lyria plays a full minute between steers.
+// A DEMO press restarts the minute, so its first move is a full hour, a full minute later.
+function arm() {
+  clearInterval(tickTimer);
+  tickAt = Date.now() + CLOCK_MS;
+  tickTimer = setInterval(() => {
+    tickAt = Date.now() + CLOCK_MS;
+    const next = followed();
+    if (next === null || next === position) return;
+    position = next;
+    render();
+    commit();
+  }, CLOCK_MS);
+}
+arm();
+const mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
 setInterval(() => {
   const s = player.status();
-  const mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
   $('stats').textContent = playing ? `played ${mmss(s.played)} · gaps ${s.gaps} · buffer ${s.buffered.toFixed(1)} s` : '';
+  dayName.textContent = demo ? `change in ${Math.ceil((tickAt - Date.now()) / 1000)} s` : 'Day';
+  changeTick();
 }, 500);
 // Audio health to the session log: player.send, not send(), which would redraw the monitor.
 setInterval(() => { if (playing && player.isOpen()) player.send({ s: share(), stats: player.status() }); }, STATS_MS);
@@ -108,11 +184,63 @@ $('lamp').style.setProperty('--fade', `${player.FADE}s`);
 render();
 commit();
 
-// The words the model hears for one fader: the heard value, the offset when off 50, the phrase outside the deadband.
+// What a strip says, on its readout and to a screen reader: the value, the end in effect and what the move
+// sends, in the listener's words. What a feeling says comes from the screen: `low` or `high` (its end's words
+// are sent), `day` (the day has it), `rest` (toward the end the theme's tracks sit at), `held` (two feelings want
+// one clause and the bigger move holds it). Before the first screen it says its value alone.
+function dbAt(v) { return Math.round(travel(v, MASTERING.travel.bass)); }
+function signed(n) { return (n > 0 ? '+' : '') + n; }
 function faderText(f) {
-  const h = heard()[f.id], off = board[f.id] - 50;
-  const words = Math.abs(h - 50) / 50 < DEADBAND ? '' : phrase(spec(), f.id, h < 50 ? 'low' : 'high') || 'instrumental';
-  return `${f.label} ${h}${off ? ` (offset ${off > 0 ? '+' : ''}${off})` : ''}${words ? `: ${words}` : ''}`;
+  const { id, label } = f, [lo, hi] = POLES[id];
+  if (id === 'change') return `${label}: ${changeText(CHANGE[changeNotch(board.change)])}`;
+  if (id === 'tempo') {
+    if (!screen) return `${label}: in 5 bpm steps`;
+    const b = screen.bpm, c = screen.ticks[3]; // the middle tick: the day's own bpm, no offset
+    return `${label} ${b} bpm${b === c ? '' : `, ${b < c ? lo[0] : hi[0]}`}: in 5 bpm steps, the day plays ${screen.style} at ${c}`;
+  }
+  if (id === 'bass') { const g = dbAt(board.bass); return `${label} ${signed(g)} dB${g ? `, ${g < 0 ? lo[0] : hi[0]}: ${g < 0 ? 'less' : 'more'} low end under 100 Hz` : ': as the model plays it'}`; }
+  const head = `${label} ${heard()[id]}`, said = screen?.feelings[id];
+  if (said === 'rest') return `${head}: ${POLES[id][restOf(id) === 'low' ? 0 : 1][0]}, where ${spec().label}'s tracks sit`;
+  if (said === 'day') return `${head}: as the day has it`;
+  if (said === 'held') return `${head}: a bigger move holds the ${FADERS[id].slot}`;
+  if (said === 'low' || said === 'high') { const [word, does] = said === 'low' ? lo : hi; return `${head}, ${word}: ${does}`; }
+  return head;
+}
+
+// Voices is a switch: `voice` stays a number, on above 50, and the switch sets its offset to 0 or 100. A tweak
+// may turn it on: the switch then shows on in dim and says which (the screen's `voice`). with the day's voice at 0 (Focus, Deep
+// pulled down) even 100 does not reach above 50; the switch then stays off, as it is heard.
+function buildVoices() {
+  const lcd = el('span', { class: 'lcd' });
+  const button = el('button', { class: 'rocker', id: 'voices', type: 'button', role: 'switch', 'aria-labelledby': 'lbl-voice', 'aria-describedby': 'voices-why' },
+    el('span', { text: 'ON' }), el('span', { text: 'OFF' }));
+  const why = el('p', { class: 'voices__why', id: 'voices-why' });
+  button.addEventListener('click', () => { board.voice = heard().voice > 50 ? 0 : 100; interacted(); render(); commit(); });
+  document.querySelector('.strips[data-group="character"] .strips__inner').append(el('div', { class: 'voices' },
+    el('div', { class: 'scribble' }, lcd, el('span', { class: 'scribble__name', id: 'lbl-voice', text: FADERS.voice.label })), button, why));
+  return { lcd, button, why };
+}
+
+function drawVoices(h) {
+  const on = h.voice > 50, dim = on && board.voice <= 50;
+  const by = (screen?.voice ?? []).map(label => `the ${label} tweak`);
+  voices.lcd.textContent = on ? 'ON' : 'OFF';
+  voices.button.setAttribute('aria-checked', String(on));
+  voices.button.classList.toggle('is-dim', dim);
+  voices.why.textContent = !on ? 'instrumental' : dim ? `on: ${by.join(' and ') || 'the day'}` : 'wordless voices';
+}
+
+function changeText(n) {
+  return n.every === null ? 'off, no new track' : n.every ? `a new track every ${n.every / 60} minute${n.every > 60 ? 's' : ''}` : 'a new track when you press NEXT';
+}
+
+// The Change strip: the notch on its LCD, or, while the timer runs, the time to the next track, which the meter drains.
+function drawChange() {
+  const { value, meter } = ui.faders.change, every = changeEvery();
+  const left = playing && every ? Math.max(0, every - (Date.now() - changedAt) / 1000) : null;
+  value.textContent = left === null ? CHANGE[changeNotch(board.change)].label : mmss(left);
+  [...meter.children].forEach((seg, i) => { seg.classList.toggle('on', left !== null && i < Math.ceil(left / every * meter.children.length)); seg.classList.remove('ask'); });
+  nextButton.disabled = every === null;
 }
 
 // The master lever is the volume: the listener's, never shared.
@@ -124,20 +252,29 @@ function buildVolume() {
   $('master').append(wrap);
 }
 
-// The day lever: a drag stops the clock, CLOCK brings it back. The CLOCK button sits in the lever head but is not
-// the lever's engage button, which desk.js would relabel ON/OFF every frame.
+// The day lever: a drag stops the clock, CLOCK brings it back, DEMO runs the day fast on from where the lever stands.
+// Both buttons sit in the lever head but neither is the lever's engage button, which desk.js would relabel ON/OFF
+// every frame. Either one pressed again stops the day where it is. In the demo the lever's name counts down to the
+// next move.
 function buildDay() {
-  const ctl = bound(() => position, v => { position = v; following = false; });
+  const ctl = bound(() => position, v => { position = v; following = false; demo = null; });
   const wrap = el('div', { class: 'lever' });
   const clock = el('button', { class: 'onoff clock', type: 'button', 'aria-label': 'Follow the clock', text: 'CLOCK' });
-  clock.addEventListener('click', () => { following = !following; if (following) position = clockPosition(spec(), new Date()); interacted(); render(); commit(); });
+  clock.addEventListener('click', () => { following = !following; demo = null; if (following) position = followed(); interacted(); render(); commit(); });
+  const demoBtn = el('button', { class: 'onoff clock', type: 'button', 'aria-label': 'Run the day fast: an hour every 60 seconds', title: 'Run the day fast from now; an hour becomes 60 seconds.', text: 'DEMO' });
+  demoBtn.addEventListener('click', () => {
+    demo = demo ? null : { since: Date.now(), from: new Date().setHours(0, 0, 0, 0) + hourOf(position) * 3600_000 };
+    following = false;
+    if (demo) arm();
+    interacted(); render(); commit();
+  });
   const near = () => spec().stops[nearestStop(spec(), position)].label;
   ui.knobs.day = buildLever({ id: 'day', label: 'Day', min: 0, max: 100, step: 1, detents: spec().stops.map((_, i) => stopPosition(spec(), i)) }, ctl, wrap, null,
-    () => `Day: ${near()}, ${clockText(hourOf(position))}${following ? ', following the clock' : ''}`,
+    () => `Day: ${near()}, ${clockText(hourOf(position))}${following ? ', following the clock' : demo ? ', demo' : ''}`,
     () => `${near()} ${position}`);
-  wrap.querySelector('.lever__head').prepend(clock);
+  wrap.querySelector('.lever__head').prepend(clock, demoBtn);
   $('day').prepend(wrap);
-  return clock;
+  return [clock, demoBtn, wrap.querySelector('.lever__name')];
 }
 
 // The five tweaks of the stop nearest the day lever. Each keeps its own value.
@@ -146,42 +283,13 @@ function showTweaks(i) {
   $('tweaks').replaceChildren();
   $('tweaks-label').textContent = `Tweak ${spec().stops[i].label}`;
   for (const [id, tw] of stopTweaks(spec(), i)) {
+    tweaks[id] ??= 50; // a theme with its own tweaks (Dubstep) chosen after the load: its ids are not in the state yet, and the lever's draw threw on undefined
     const wrap = el('div', { class: 'lever', title: tw.hint });
     ui.knobs[id] = buildLever({ id, label: tw.label, min: 0, max: 100, step: 1, detents: [50] }, bound(() => tweaks[id], v => { tweaks[id] = v; }), wrap, null,
       () => `${tw.label} ${tweaks[id]}: ${tw.hint}`, () => String(tweaks[id]));
     $('tweaks').append(wrap);
   }
   shown = `${spec().id}:${i}`;
-}
-
-// ------------------------------------------------------------------------------------------ typed days
-
-async function loadDay(id) {
-  try { const r = await fetch(`${RELAY_HTTP}/days/${encodeURIComponent(id)}`); return r.ok ? await r.json() : null; }
-  catch { return null; }
-}
-
-// The describe box: the text goes up the socket; the relay answers with the day's id at once and works on. The page
-// then follows the id, so closing the tab loses nothing: the link is the day.
-async function describe() {
-  const text = $('describe').value.trim();
-  if (text.length < 10) return lamp('say a little more about the day');
-  if (!await connected()) return;
-  player.send({ s: share(), describe: text });
-  lamp('writing your day');
-}
-
-// Poll the relay until the day is ready, then open it on its own link; a failed one says why and the built-in plays on.
-function follow(id) {
-  const tick = async () => {
-    const d = await loadDay(id);
-    if (!d) return lamp('no such day: the built-in plays');
-    if (d.status === 'ready') { writeHash('s', null); return location.reload(); }
-    if (d.status === 'failed') return lamp(`the day did not pass: ${d.reason}`);
-    lamp(`${d.status === 'writing' ? 'writing your day' : 'checking your day'}${d.progress ? ` (${d.progress})` : ''}`);
-    setTimeout(tick, POLL_MS);
-  };
-  tick();
 }
 
 // ------------------------------------------------------------------------------------------ transport
@@ -198,56 +306,64 @@ async function connected() {
 async function play() {
   if (!await connected()) return;
   player.volume(ui.knobs.volume.ctl.value / 100);
-  const { prompts, config, cut, style } = now();
   playing = true;
-  lastBpm = config.bpm;
-  lastCut = cut;
-  lastBeat = beatOf(style, spec().theme.beat);
-  lastPrompts = prompts;
-  const a = haiku ? ask() : null;
-  if (a) lastAsk = askKey(a);
-  send({ prompts, config, control: 'play', ...(a && { ask: a }) });
+  send('play');
+  changedAt = Date.now();
 }
 
-function send(frame, via = player.send) {
-  if (frame.prompts) { lastSent = promptKey(frame.prompts); filtered = null; lamp(frame.ask ? 'asking the LLM' : 'steering'); }
-  via({ s: share(), ...frame });
-  if (frame.config) lastConfig = frame.config;
-  monitor(frame.ask ? ['asking the LLM; the rules play if it fails'] : []);
+// The board: the share string, where the day stands, the crate's track and the link's pins, `seed` a fresh one
+// for NEXT under a pinned seed. No prompts and no config leave the page. `control` play starts a deck.
+function send(control = null, via = player.send, seed = undefined) {
+  const s = share(), pins = formatP({ ...p, ...(seed !== undefined && { seed }) });
+  const frame = { s, board: { s, position, track, ...(pins && { p: pins }) }, ...(control && { control }) };
+  lastSent = keyOf(frame.board);
+  releaseKey = null;
+  filtered = null;
+  if (playing) { lamping = 'screen'; lamp('steering'); }
+  via(frame);
+  if (control === 'play') ear = null; // a new deck: its ear starts over
+  monitor([]);
 }
 
-// The model monitor, on the left panel: the config, one field a line, and the LLM's notes. The prompt text stays off
-// the page. Before Play it shows the config the desk would send.
-function monitor(extra = []) {
-  const lines = [...Object.entries(lastConfig).map(([k, v]) => `${k === 'musicGenerationMode' ? 'mode' : k} ${v}`), ...extra];
+// The model monitor, on the left panel: a warning, and what the relay's ear heard last. No prompt and no config.
+function monitor(extra = notes) {
+  notes = extra;
+  const lines = [...extra,
+    ...(ear ? [`heard ${ear.tempo_found} bpm · ${ear.centroid_khz} kHz${ear.band ? ` (records ${ear.band[0]} to ${ear.band[1]})` : ' (no records to compare)'} · width ${ear.width}`, ...ear.defects.map(d => `defect: ${d}`)] : [])];
   $('monitor').replaceChildren(...lines.map(text => el('li', { text })));
 }
 
 function onFrame(m) {
-  if (m.day) { // the relay took the description: follow the day on its own id
-    if (m.day.status === 'refused') return lamp(`day refused: ${m.day.reason}`);
-    writeHash('d', m.day.id);
-    return follow(m.day.id);
-  }
+  if (m.screen) return onScreen(m.screen);
   if (m.status) {
-    // Follow the relay both ways: with the LLM on, Lyria's connect reports "stopped" before the delayed play lands.
+    // Follow the relay both ways: Lyria's connect can report "stopped" before a play lands.
     if (m.status === 'playing') playing = true;
     if (m.status === 'stopped' || m.status === 'closed' || m.status === 'unauthorized' || m.status === 'busy') playing = false;
     if (m.status === 'unauthorized') return lamp('token rejected');
     if (m.status === 'busy') return lamp('relay busy, try later');
     $('lamp').classList.toggle('crossfading', m.status === 'crossfading');
-    if (m.status === 'crossfading') return lamp(`crossfading to ${lastBpm} bpm`);
-    return lamp(m.status === 'playing' && lastSent ? 'steering' : m.status + (m.reason ? ` (${m.reason})` : ''));
+    if (m.status === 'crossfading') return lamp(`crossfading${screen ? ` to ${screen.bpm} bpm` : ''}`);
+    return lamp(m.status === 'playing' && lamping ? 'steering' : m.status + (m.reason ? ` (${m.reason})` : ''));
   }
   if (m.filtered) { filtered = m.filtered; return lamp(`filtered: ${m.filtered} (${m.reason})`); }
   if (m.warning) { lamp(m.warning); return monitor([`warning: ${m.warning}`]); } // the lamp is overwritten by the next chunk
-  if (m.asked) { // the LLM's prompts go to Lyria right after this frame
-    previous = m.asked.prompts;
-    lastSent = promptKey(previous);
-    lamp('steering');
-    return monitor([`LLM: ${m.asked.note}`, `${m.asked.ms} ms · ${m.asked.cached} cached tokens`]);
-  }
-  if (m.chunk && promptKey(m.chunk.clientContent?.weightedPrompts || []) === lastSent) { lastSent = null; lamp(filtered ? `playing, filtered: ${filtered}` : 'playing'); }
+  if (m.heard) { ear = m.heard; return monitor(); } // the relay's ear: shown, nothing more
+  if (!m.chunk || lamping !== 'chunk') return;
+  lamping = null;
+  lamp(filtered ? `playing, filtered: ${filtered}` : 'playing');
+}
+
+// A screen answers a board: draw it. One with `cross` that answers a release or a clock step on a playing page
+// starts a second deck with that board and play; one that answers a drag never does (the release after it will).
+function onScreen(sc) {
+  const key = keyOf(sc.board);
+  screen = sc;
+  screenTheme = decodeState(sc.board.s).theme;
+  screenAt = JSON.stringify([sc.board.s, sc.board.position]);
+  if (key === lastSent && lamping === 'screen') lamping = 'chunk';
+  capBoard();
+  render();
+  if (sc.cross && key === releaseKey && playing && player.isOpen()) send('play', player.cross);
 }
 
 function lamp(text) {
@@ -258,72 +374,61 @@ function lamp(text) {
 // ------------------------------------------------------------------------------------------- steering
 
 // Every frame, after desk.js has drawn the controls: the tweaks of the nearest stop, the strip LCDs and meters,
-// the day readouts, the style word, then a debounced live steer that keeps the committed tempo.
+// the day readouts, the genre word, then, while the socket is open, a debounced live steer.
 function renderPage() {
   const i = nearestStop(spec(), position), d = day(), h = heard();
   if (`${spec().id}:${i}` !== shown) { showTweaks(i); return render(); } // new levers: draw them too
   const key = JSON.stringify(d);
   if (key !== lastDay && lastDay) { document.documentElement.classList.add('settling'); clearTimeout(glideTimer); glideTimer = setTimeout(() => document.documentElement.classList.remove('settling'), 200); }
   lastDay = key;
-  for (const id of IDS) { // the LCD shows what the model hears, a struck offset when the fader is off the day
-    const off = board[id] - 50;
-    ui.faders[id].value.replaceChildren(...(off ? [el('s', { text: (off > 0 ? '+' : '') + off })] : []), String(h[id]));
+  for (const id of FEELINGS) { // the LCD shows what the model hears, a struck offset when the fader is off the day
+    const off = board[id] - 50, { strip, value } = ui.faders[id];
+    value.replaceChildren(...(off ? [el('s', { text: signed(off) })] : []), String(h[id]));
+    if (restOf(id)) strip.dataset.rest = restOf(id); else delete strip.dataset.rest; // style.css .capzone, the struck end
+    strip.style.setProperty('--floor', d[id]);
   }
+  ui.faders.tempo.value.replaceChildren(screen ? String(screen.bpm) : '', el('small', { text: 'BPM' }));
+  ui.faders.tempo.strip.querySelectorAll('.tick').forEach((t, i) => { t.textContent = screen?.ticks[i] ?? ''; });
+  ui.faders.bass.value.replaceChildren(signed(dbAt(board.bass)), el('small', { text: 'dB' }));
   lightMeters({ faders: h }, d); // bright: what the model hears, up to the cap; dim: where the day alone would put it
+  drawChange();
+  drawVoices(h);
+  // The chain's two live controls: Bass, and the width half of Space as heard. A `p=bass` or `p=space` pin wins.
+  if (p.bass === undefined) player.bass(board.bass);
+  if (p.space === undefined) player.space(h.space);
   clockButton.setAttribute('aria-pressed', String(following));
+  demoButton.setAttribute('aria-pressed', String(demo !== null));
   stops.forEach((b, j) => b.setAttribute('aria-current', String(j === i)));
   $('clock-time').textContent = clockText(hourOf(position));
   $('clock-stop').textContent = spec().stops[i].label;
-  $('style').textContent = dayStyle(spec(), position);
+  $('style').textContent = screen?.style ?? '';
   $('meta').textContent = `${spec().label} · ${spec().stops[i].label} · ${position}`;
   player.volume(ui.knobs.volume.ctl.value / 100);
-  if (!playing) { lastConfig = now().config; return monitor(); }
+  if (!player.isOpen()) return;
   clearTimeout(steerTimer);
-  clearTimeout(rampTimer); // a drag replaces the whole list; the ramp is over
-  steerTimer = setTimeout(() => {
-    const { prompts, config } = now(), c = { ...config, bpm: lastBpm ?? config.bpm };
-    if (!haiku) { lastPrompts = prompts; return send({ prompts, config: c }); }
-    // The LLM writes the words on release (about 2.5 s a call); Lyria's own controls need no words and blend live.
-    send({ config: c });
-  }, STEER_MS);
+  steerTimer = setTimeout(steer, STEER_MS);
 }
 
-// On release: the share link, the skin, a second deck cross-faded in if the tempo step or the rhythm skeleton changed,
-// a ramp if only the words did (a genre word flip or a new clause; v1 cut those), and
-// the LLM if the state moved. With the LLM on, a word flip blends through `previous` instead of a ramp. `force`
-// sends even when nothing changed: switching between the LLM and the rules.
-function runRamp(from, to, config) {
-  let i = 0;
-  const step = () => {
-    send({ prompts: ramp(from, to, RAMP[i]), ...(i === 0 && { config }) });
-    if (++i < RAMP.length) rampTimer = setTimeout(step, RAMP_MS);
-  };
-  lastPrompts = to;
-  step();
+// The live steer: a board at most every STEER_MS while a drag goes on. A render that moves nothing on the board (the
+// volume, a screen drawn) sends nothing; the relay skips a board that moves nothing the model hears.
+function steer() {
+  if (lastSent === keyOf({ s: share(), position, track, p: formatP(p) })) return;
+  send();
 }
 
-function commit(force = false) {
+// On release, a clock step or a click: the share link, the skin, and while the socket is open one board, whose screen
+// says whether it needs a second deck (onScreen).
+function commit() {
   const stop = nearestStop(spec(), position), skin = spec().skin;
   if (`${skin}:${stop}` !== skinned) {
     skinned = `${skin}:${stop}`;
-    const apply = () => applyAssets(skin, PALETTES[skin], skin2(skin, daylight(stop)));
+    const apply = () => applyAssets(skin, PALETTES[skin], skin2(skin, stop));
     if (document.startViewTransition && !reducedMotion.matches) document.startViewTransition(apply); else apply();
   }
   writeHash('s', share());
   if (Object.keys(p).length) writeHash('p', formatP(p));
-  if (!playing) return;
-  const { prompts, config, cut, style } = now(), beat = beatOf(style, spec().theme.beat);
-  const hard = config.bpm !== lastBpm || beat !== lastBeat, moved = cut !== lastCut;
-  const a = haiku ? ask() : null, asked = a && askKey(a) !== lastAsk;
-  if (!hard && !moved && !asked && !force) return;
+  if (!player.isOpen()) return;
   clearTimeout(steerTimer);
-  clearTimeout(rampTimer);
-  lastBpm = config.bpm;
-  lastBeat = beat;
-  lastCut = cut;
-  if (a) lastAsk = askKey(a);
-  if (moved && !hard && !a && lastPrompts) return runRamp(lastPrompts, prompts, config);
-  lastPrompts = prompts;
-  if (hard) return send({ prompts, config, control: 'play', ...(a && { ask: a }) }, player.cross);
-  send({ prompts, config, ...(a && { ask: a }) });
+  send();
+  releaseKey = lastSent;
 }
