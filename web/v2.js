@@ -345,12 +345,12 @@ function onFrame(m) {
     if (m.status === 'crossfading') return lamp(`crossfading${screen ? ` to ${screen.bpm} bpm` : ''}`);
     return lamp(m.status === 'playing' && lamping ? 'steering' : m.status + (m.reason ? ` (${m.reason})` : ''));
   }
-  if (m.filtered) { filtered = m.filtered; return lamp(`filtered: ${m.filtered} (${m.reason})`); }
+  if (m.filtered) { filtered = m.filtered === true ? '' : `: ${m.filtered}`; return lamp(`filtered${filtered}${m.reason ? ` (${m.reason})` : ''}`); } // a production relay sends no text
   if (m.warning) { lamp(m.warning); return monitor([`warning: ${m.warning}`]); } // the lamp is overwritten by the next chunk
   if (m.heard) { ear = m.heard; return monitor(); } // the relay's ear: shown, nothing more
   if (!m.chunk || lamping !== 'chunk') return;
   lamping = null;
-  lamp(filtered ? `playing, filtered: ${filtered}` : 'playing');
+  lamp(filtered === null ? 'playing' : `playing, filtered${filtered}`);
 }
 
 // A screen answers a board: draw it. One with `cross` that answers a release or a clock step on a playing page

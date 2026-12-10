@@ -347,3 +347,25 @@ test('a typed day (d= in the link) is off: the page sends a board for the built-
   assert.deepEqual(frame.board, { s, position: more, track: 0 });
   assert.ok(!('prompts' in frame) && !('config' in frame));
 });
+
+test('a filtered frame without text (a production relay, #151) reads "filtered" at once and "playing, filtered" on the next chunk', async () => {
+  const [ws] = await page(`#s=${s}`);
+  screen(ws);
+  ws.text({ deck: 0, filtered: true });
+  await settle();
+  assert.equal(byId.lamp.textContent, 'filtered');
+  ws.text({ deck: 0, chunk: {} });
+  await settle();
+  assert.equal(byId.lamp.textContent, 'playing, filtered');
+});
+
+test('a filtered frame with text (dev mode) still shows the text and the reason', async () => {
+  const [ws] = await page(`#s=${s}`);
+  screen(ws);
+  ws.text({ deck: 0, filtered: 'my words', reason: 'safety' });
+  await settle();
+  assert.equal(byId.lamp.textContent, 'filtered: my words (safety)');
+  ws.text({ deck: 0, chunk: {} });
+  await settle();
+  assert.equal(byId.lamp.textContent, 'playing, filtered: my words');
+});
