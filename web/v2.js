@@ -20,6 +20,8 @@
 // A stop is a crate of tracks: Reseed steps `track`, and the next caption of the stop's crate plays on the new
 // deck. The Change strip runs it: OFF, CLICK (its NEXT button only), or a new track every 5 down to 1 minute,
 // counted from Play and from each press; `p=reseed:<seconds>` pins the timer.
+// A visitor without a token logs in with GitHub through the relay and plays on that login for a limited time:
+// the login control, the time left, and the lamp when the time is up.
 import * as player from './player.js';
 import { MASTERING, at as travel } from './mastering.js';
 import { clockPosition, nearestStop, stopPosition, stopTweaks, builtin, tweakIds, restBoard, THEMES, FADERS, IDS, CHANGE, changeNotch, encodeState, decodeState, parseP, formatP } from './board.js';
@@ -29,6 +31,22 @@ import { PALETTES, FONTS, skin2 } from './skins2.js';
 const STEER_MS = 200, CLOCK_MS = 60_000, STATS_MS = 30_000;
 const hash = () => new URLSearchParams(location.hash.slice(1));
 const writeHash = (k, v) => { const h = hash(); v === null ? h.delete(k) : h.set(k, v); history.replaceState(null, '', '#' + h.toString().replace(/%2B/g, '+')); };
+
+// The relay's GitHub login sends the browser back here with `login` and `name` added to the fragment, beside the mark
+// the page put there before it left (logIn). The page keeps them, as player.js keeps a token, only with the mark it
+// holds: a link with someone else's login and no mark logs nobody in. `login_error` says why there is no login. All
+// four leave the address, the rest of the fragment stays.
+const LOGIN_KEYS = ['login', 'name', 'mark', 'login_error'];
+const loginError = hash().get('login_error');
+{
+  const h = hash();
+  if (h.has('login') && h.has('name') && sessionStorage.loginMark && h.get('mark') === sessionStorage.loginMark) {
+    localStorage.relayLogin = h.get('login');
+    localStorage.relayName = h.get('name');
+    delete sessionStorage.loginMark;
+  }
+  if (LOGIN_KEYS.some(k => h.has(k))) { for (const k of LOGIN_KEYS) h.delete(k); history.replaceState(null, '', '#' + h.toString().replace(/%2B/g, '+')); }
+}
 
 const spec = () => builtin(theme);
 const share = () => encodeState({ theme, position: following ? null : position, board, tweaks });
@@ -125,6 +143,9 @@ const nextButton = el('button', { class: 'onoff go', id: 'reseed', type: 'button
 ui.faders.change.strip.querySelector('.strip__head').append(nextButton);
 buildStepped('theme', 'Theme', Object.entries(THEMES).map(([v, t]) => ({ v, t: t.label })), () => theme, v => { theme = v; capBoard(); });
 buildVolume();
+let leftAt = null; // ms when the login's time runs out, by this page's clock: from the relay's last `left` frame
+const login = buildLogin();
+drawLogin();
 const [clockButton, demoButton, dayName] = buildDay();
 const stops = spec().stops.map((s, i) => {
   const b = el('button', { class: 'stop', type: 'button', text: s.label, ...(s.hint && { title: s.hint }) });
@@ -156,6 +177,7 @@ function changeTick() {
   drawChange();
 }
 if (hash().has('d')) lamp('typed days are off: the built-in day plays');
+if (loginError !== null) lamp(loginError === 'denied' ? 'login cancelled' : 'login failed');
 // Once a minute the day follows its clock: a notch now and then on the wall clock, an hour a tick in the demo, so Lyria plays a full minute between steers.
 // A DEMO press restarts the minute, so its first move is a full hour, a full minute later.
 function arm() {
@@ -177,6 +199,7 @@ setInterval(() => {
   $('stats').textContent = playing ? `played ${mmss(s.played)} · gaps ${s.gaps} · buffer ${s.buffered.toFixed(1)} s` : '';
   dayName.textContent = demo ? `change in ${Math.ceil((tickAt - Date.now()) / 1000)} s` : 'Day';
   changeTick();
+  drawLogin();
 }, 500);
 // Audio health to the session log: player.send, not send(), which would redraw the monitor.
 setInterval(() => { if (playing && player.isOpen()) player.send({ s: share(), stats: player.status() }); }, STATS_MS);
@@ -277,6 +300,49 @@ function buildDay() {
   return [clock, demoBtn, wrap.querySelector('.lever__name')];
 }
 
+// The login control, in the brand row: "Log in with GitHub", or the name, the time left while a socket is open, and
+// "Log out". Built once and redrawn as text, so a keyboard keeps its place on the button.
+function buildLogin() {
+  const name = el('span', { class: 'login__name' }), left = el('span', { class: 'login__left' });
+  const button = el('button', { class: 'switch', type: 'button' });
+  button.addEventListener('click', () => localStorage.relayLogin ? logOut() : logIn());
+  $('login').append(name, left, button);
+  return { name, left, button };
+}
+
+function drawLogin() {
+  const on = Boolean(localStorage.relayLogin);
+  login.name.textContent = on ? localStorage.relayName ?? '' : '';
+  login.left.textContent = on && leftAt !== null && player.isOpen() ? `${Math.max(0, Math.ceil((leftAt - Date.now()) / 60_000))} min left` : '';
+  login.button.textContent = on ? 'Log out' : 'Log in with GitHub';
+}
+
+// To the relay's GitHub login (its socket address with http for ws). It sends the browser back to this address, the
+// fragment and the mark included, with the login or `login_error` added.
+function logIn() {
+  const mark = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+  sessionStorage.loginMark = mark; // this tab's: another tab's login keeps its own
+  const h = hash();
+  h.set('mark', mark);
+  const back = `${location.href.split('#')[0]}#${h.toString().replace(/%2B/g, '+')}`;
+  location.href = `${player.RELAY.replace(/^ws/, 'http')}/login/github?back=${encodeURIComponent(back)}`;
+}
+
+// The decks that play on the login stop with it (player.js); a token's play on.
+function logOut() {
+  player.logout();
+  leftAt = null;
+  if (!player.isOpen()) playing = false;
+  drawLogin();
+  lamp('logged out');
+}
+
+// The moment the relay gives the time back (UTC ISO 8601), as local hours and minutes.
+function timeUp(back) {
+  const t = new Date(back);
+  return Number.isNaN(t.getTime()) ? 'time is up' : `time is up, back at ${clockText(t.getHours() + t.getMinutes() / 60)}`;
+}
+
 // The five tweaks of the stop nearest the day lever. Each keeps its own value.
 function showTweaks(i) {
   for (const id of tweakIds(spec())) delete ui.knobs[id];
@@ -298,9 +364,22 @@ function showTweaks(i) {
 async function connected() {
   if (player.isConnecting()) { lamp('still connecting, hold on'); return false; } // a second click while the relay cold-starts
   if (player.isOpen()) return true;
+  if (!player.hello()) { lamp('log in to play'); return false; } // off localhost with no token and no login: no socket
   lamp('connecting to relay');
   try { await player.connect(player.RELAY, onFrame); return true; }
-  catch (e) { lamp(e.code === 4401 ? 'token rejected' : e.code === 4429 ? 'relay busy, try later' : `no relay at ${player.RELAY}`); return false; }
+  catch (e) {
+    if (e.code === 4401) refused(e.via);
+    else lamp(e.code === 4403 ? timeUp(e.reason) : e.code === 4429 ? 'relay busy, try later' : `no relay at ${player.RELAY}`);
+    return false;
+  }
+}
+
+// A 4401: player.js forgot what the relay refused. A login: the control asks for a new one. None (`via` null): the
+// browser holds no token and no login any more, say from another tab.
+function refused(via) {
+  if (via === 'token') return lamp('token rejected');
+  drawLogin();
+  lamp(via === 'login' ? 'logged out, log in again' : 'log in to play');
 }
 
 async function play() {
@@ -335,13 +414,15 @@ function monitor(extra = notes) {
 
 function onFrame(m) {
   if (m.screen) return onScreen(m.screen);
+  if ('left' in m) { leftAt = Date.now() + m.left * 1000; return drawLogin(); } // the login's time left, in seconds
   if (m.status) {
     // Follow the relay both ways: Lyria's connect can report "stopped" before a play lands.
     if (m.status === 'playing') playing = true;
-    if (m.status === 'stopped' || m.status === 'closed' || m.status === 'unauthorized' || m.status === 'busy') playing = false;
-    if (m.status === 'unauthorized') return lamp('token rejected');
-    if (m.status === 'busy') return lamp('relay busy, try later');
+    if (['stopped', 'closed', 'unauthorized', 'busy', 'timeup'].includes(m.status)) playing = false;
     $('lamp').classList.toggle('crossfading', m.status === 'crossfading');
+    if (m.status === 'unauthorized') return refused(m.via);
+    if (m.status === 'busy') return lamp('relay busy, try later');
+    if (m.status === 'timeup') return lamp(timeUp(m.back));
     if (m.status === 'crossfading') return lamp(`crossfading${screen ? ` to ${screen.bpm} bpm` : ''}`);
     return lamp(m.status === 'playing' && lamping ? 'steering' : m.status + (m.reason ? ` (${m.reason})` : ''));
   }

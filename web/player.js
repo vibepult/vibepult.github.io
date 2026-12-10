@@ -15,21 +15,34 @@ const LEAD = 2.0;
 export const FADE = 5.0;
 // Local pages talk to a local relay; any other page (GitHub Pages, a phone on the LAN) to the Fly app, which is
 // wss so an https page may open it.
-const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);
-export const RELAY = LOCAL ? `ws://${location.hostname}:8765` : "wss://vibepult-relay.fly.dev";
+const local = () => ["localhost", "127.0.0.1"].includes(location.hostname);
+export const RELAY = local() ? `ws://${location.hostname}:8765` : "wss://vibepult-relay.fly.dev";
 
-// A token in the URL fragment (#token=...) is saved and stripped; the fragment never reaches a server.
+// A token in the URL fragment (#token=...) is saved and stripped, so the token never reaches a server. The rest of
+// the fragment does: a login sends it to the relay inside `back` (v2.js).
 const frag = new URLSearchParams(location.hash.slice(1));
 if (frag.has("token")) {
   localStorage.relayToken = frag.get("token");
   frag.delete("token");
   history.replaceState(null, "", location.pathname + location.search + (frag.size ? "#" + frag.toString().replace(/%2B/g, "+") : ""));
 }
-// No token, or one the relay refused: the page shows nothing. The relay spends the key's quota, so a person without
-// a token gets a blank page, not a desk to look at. The body starts hidden in the html, so nothing flashes while the
-// modules load and nothing shows with JavaScript off. Not on localhost: the relay there is in dev mode, any token goes.
-const blank = () => { document.body.hidden = true; };
-if (LOCAL || localStorage.relayToken) document.body.hidden = false; else blank();
+// The page shows to everyone: a visitor without a token logs in with GitHub (v2.js). The body starts hidden
+// in the html, so nothing flashes while the modules load and nothing shows with JavaScript off.
+document.body.hidden = false;
+
+// The first frame of a socket: the token, else the login, which v2.js keeps, else on localhost an empty token,
+// which the dev relay takes. Null: nothing to play on.
+export function hello() {
+  if (localStorage.relayToken) return { token: localStorage.relayToken };
+  if (localStorage.relayLogin) return { login: localStorage.relayLogin };
+  return local() ? { token: "" } : null;
+}
+// A token or a login the relay refused (4401) is forgotten: the one in `first`, not another that the browser holds by
+// now (another tab logged in meanwhile).
+function forget(first) {
+  if (first.token && localStorage.relayToken === first.token) delete localStorage.relayToken;
+  if (first.login && localStorage.relayLogin === first.login) { delete localStorage.relayLogin; delete localStorage.relayName; }
+}
 // The mastering chain (mastering.js) sits between the decks and the volume. Always, since 2026-11-06: heard better on
 // three Party pairs offline and not worse live. `p=master:0` plays the plain path, one reload apart,
 // for an A/B by ear. Read once at load, like the token. Its two live controls, Bass and the width half of Space, are
@@ -64,28 +77,36 @@ export function connect(relay, status) {
   return pending = open().then((d) => { deck = d; }).finally(() => { pending = null; });
 }
 
-// Resolves on the relay's first frame (its ack to our token), rejects with the close code (e.code) before that:
-// 4401 unauthorized, 4429 busy, 1006 no relay.
+// Resolves on the relay's first frame (its ack to our hello), rejects with the close code (e.code) before that:
+// 4401 unauthorized, 4403 time used up (e.reason: when it is back), 4429 busy, 1006 no relay. `e.via` and `d.via`
+// say what the socket played on: "token" or "login".
+// Two 4401s are the page's own, as the relay would say them: nothing to play on, which opens no socket (`via`
+// null); and a login that this browser forgot before the relay's ack (Log out, here or in another tab), which closes
+// that socket.
 function open() {
-  const d = { ws: new WebSocket(url), bus: null, nextStart: 0, live: false, prime: true, onfirst: null };
+  const first = hello();
+  if (!first) return Promise.reject(Object.assign(new Error("no token, no login"), { code: 4401, via: null }));
+  const d = { ws: new WebSocket(url), bus: null, nextStart: 0, live: false, prime: true, onfirst: null, via: first.login ? "login" : "token" };
   d.ws.binaryType = "arraybuffer";
   return new Promise((ok, fail) => {
     let acked = false;
-    d.ws.onopen = () => d.ws.send(JSON.stringify({ token: localStorage.relayToken || "" }));
+    d.ws.onopen = () => d.ws.send(JSON.stringify(first));
     d.ws.onmessage = (ev) => {
       if (acked && d !== deck && d !== fading) return close(d);  // orphaned by two opens in flight: nobody steers it, nobody hears it
       if (typeof ev.data !== "string") return d.live && enqueue(d, ev.data);
       const m = JSON.parse(ev.data);
+      if (!acked && first.login && localStorage.relayLogin !== first.login) { fail(Object.assign(new Error("logged out"), { code: 4401, via: "login" })); return close(d); }
       if (!acked) { acked = true; ok(d); }
       if (m.status === "reconnecting") d.prime = true;  // the gap that follows is expected, not counted
-      if (d === deck) onstatus(m);  // a fading deck's status is nobody's business
+      if (d === deck || "left" in m) onstatus(m);  // a fading deck's status is nobody's business; the time left is the login's, whichever deck says it
     };
     // onerror needs no handler: a close always follows it
     d.ws.onclose = (ev) => {
-      if (ev.code === 4401) { delete localStorage.relayToken; blank(); }
-      if (!acked) return fail(Object.assign(new Error("relay closed"), { code: ev.code }));
+      if (ev.code === 4401) forget(first);
+      if (!acked) return fail(Object.assign(new Error("relay closed"), { code: ev.code, reason: ev.reason, via: d.via }));
       if (d !== deck) return;
-      if (ev.code === 4401 || ev.code === 4429) return onstatus({ status: ev.code === 4401 ? "unauthorized" : "busy" });
+      if (ev.code === 4403) return timeUp(ev.reason);
+      if (ev.code === 4401 || ev.code === 4429) return onstatus(ev.code === 4401 ? { status: "unauthorized", via: d.via } : { status: "busy" });
       if (!last.playing) return onstatus({ status: "closed" });
       onstatus({ status: "reconnecting", reason: "relay closed" });
       reconnect();
@@ -93,9 +114,38 @@ function open() {
   });
 }
 
+// A deck nobody hears again: silent now, closed, and no longer the deck, so its close reports nothing and nothing
+// reconnects.
+function hangUp(d) {
+  if (d === deck) { deck = null; last.playing = false; }
+  if (d === fading) fading = null;
+  close(d);
+}
+
+// The login's time is used up, said by a 4403 at any socket: every deck stops at once, nothing reconnects, and
+// the page learns when the time is back (`back`, UTC ISO 8601).
+function timeUp(back) {
+  for (const d of [deck, fading]) if (d) hangUp(d);
+  onstatus({ status: "timeup", back });
+}
+
+const hangUpLogin = () => { for (const d of [deck, fading]) if (d?.via === "login") hangUp(d); };
+
+// Log out: the browser forgets the login and the name at once, the decks that play on it close, and a new
+// socket's first frame ends the login on the relay, which then closes it. With no relay to answer, the rest holds.
+export function logout() {
+  const login = localStorage.relayLogin;
+  forget({ login });
+  hangUpLogin();
+  if (!login) return;
+  const ws = new WebSocket(RELAY);
+  ws.onopen = () => ws.send(JSON.stringify({ logout: login }));
+}
+
 // The relay went away mid-play (the Fly machine restarted, the network blinked): open a new deck after the backoff
 // and replay the last board (v2, #133), or prompts and config, with play. Audio already scheduled on the old deck
-// plays out meanwhile. Stops on STOP, on a token or cap refusal, or when cross() opened a deck in the meantime.
+// plays out meanwhile. Stops on STOP, on a token or cap refusal, on time used up, or when cross() opened a deck in
+// the meantime.
 async function reconnect() {
   const was = deck;
   await new Promise((r) => setTimeout(r, delay));
@@ -103,7 +153,8 @@ async function reconnect() {
   if (deck !== was || !last.playing) return;
   try { deck = await open(); }
   catch (e) {
-    if (e.code === 4401 || e.code === 4429) return onstatus({ status: e.code === 4401 ? "unauthorized" : "busy" });
+    if (e.code === 4403) return timeUp(e.reason);
+    if (e.code === 4401 || e.code === 4429) return onstatus(e.code === 4401 ? { status: "unauthorized", via: e.via } : { status: "busy" });
     return reconnect();
   }
   delay = 1000;
@@ -111,6 +162,7 @@ async function reconnect() {
 }
 
 export function send(frame) {
+  if (!deck) return; // hung up (time up, logged out): a steer armed before still fires
   if (frame.board) last.board = frame.board;
   if (frame.prompts) last.prompts = frame.prompts;
   if (frame.config) last.config = frame.config;
@@ -131,12 +183,18 @@ export function send(frame) {
 // a second gain curve on a bus that is still fading, which Web Audio refuses (heard 2026-10-15: every chunk after
 // that threw, and the deck's chunks piled up on one start time). A second cross() before the relay's ack waits for
 // that open, then takes the fade branch: its frame lands as a reset on the new deck, never as a third socket.
+// A new deck refused for time used up (4403) stops the music instead: no reset, no deck at all. So does one refused
+// for its login (4401): the decks on that login close, and the page hears it.
 export async function cross(frame) {
   if (opening) return opening.then(() => cross(frame));
+  if (!deck) return; // hung up (time up, logged out) while this cross waited
   if (fading) return send({ ...frame, control: "reset" });
-  const next = await (opening = open().catch(() => null));
+  const next = await (opening = open().catch((e) => e));
   opening = null;
-  if (!next) return send({ ...frame, control: "reset" });
+  if (next.code === 4403) return timeUp(next.reason);
+  if (next.code === 4401 && next.via === "login") { hangUpLogin(); return onstatus({ status: "unauthorized", via: "login" }); }
+  if (!deck) { if (!(next instanceof Error)) close(next); return; } // hung up while it opened
+  if (next instanceof Error) return send({ ...frame, control: "reset" });
   fading = deck; deck = next;
   send(frame);
   deck.bus.gain.value = 0;

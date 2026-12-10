@@ -38,16 +38,31 @@ globalThis.addEventListener = () => {};
 globalThis.innerWidth = 1280; globalThis.innerHeight = 800;
 globalThis.requestAnimationFrame = fn => setTimeout(fn, 0);
 globalThis.localStorage = {};
+globalThis.sessionStorage = {}; // per tab
 globalThis.history = { replaceState: (a, b, url) => { location.hash = url.slice(url.indexOf('#')); } };
-globalThis.location = { hostname: 'localhost', protocol: 'http:', pathname: '/v2.html', search: '', hash: '', reload() {} };
+let navigated = null; // where the page sent the browser
+globalThis.location = { hostname: 'localhost', protocol: 'http:', pathname: '/v2.html', search: '', hash: '', reload() {},
+  get href() { return `http://${this.hostname}:8000${this.pathname}${this.search}${this.hash}`; }, set href(url) { navigated = url; } };
 
 const sockets = [];
+const ACK = [{ deck: 0, status: 'connecting' }];
 class WS {
   static OPEN = 1;
-  constructor() { this.sent = []; this.readyState = 1; sockets.push(this); queueMicrotask(() => { this.onopen?.(); queueMicrotask(() => this.text({ deck: 0, status: 'connecting' })); }); }
+  static greet = ACK; // the relay's frames once the first frame is in: its ack, a login's `left` before it
+  static refuse = null; static reason = ''; // a close instead, with its reason
+  static down = false; // no relay: the socket never opens
+  constructor() {
+    this.sent = []; this.readyState = 1; sockets.push(this);
+    queueMicrotask(() => {
+      if (WS.down) return this.close(1006);
+      this.onopen?.();
+      queueMicrotask(() => WS.refuse ? this.close(WS.refuse, WS.reason) : this.say(WS.greet));
+    });
+  }
+  say([m, ...more]) { if (m) { this.text(m); queueMicrotask(() => this.say(more)); } } // one frame a turn, as a browser hands them over
   send(s) { this.sent.push(JSON.parse(s)); }
-  close(code = 1000) { if (this.readyState === 3) return; this.readyState = 3; this.onclose?.({ code }); }
-  text(m) { this.onmessage({ data: JSON.stringify(m) }); }
+  close(code = 1000, reason = '') { if (this.readyState === 3) return; this.readyState = 3; this.onclose?.({ code, reason }); }
+  text(m) { this.onmessage?.({ data: JSON.stringify(m) }); }
 }
 globalThis.WebSocket = WS;
 const node = () => ({ connect() {}, disconnect() {}, gain: { value: 1, setTargetAtTime() {}, setValueCurveAtTime() {} } });
@@ -368,4 +383,228 @@ test('a filtered frame with text (dev mode) still shows the text and the reason'
   ws.text({ deck: 0, chunk: {} });
   await settle();
   assert.equal(byId.lamp.textContent, 'playing, filtered: my words');
+});
+
+// Logins: the login control, the first frame, the time left and its end. Each test starts with no token, no
+// login and a relay that answers.
+const BACK = '2026-12-10T15:04:05+00:00';
+const hhmm = iso => { const t = new Date(iso); return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`; };
+const loginButton = () => made.find(e => e.className === 'switch');
+const loginText = cls => made.find(e => e.className === cls).textContent;
+const fragment = () => [...new URLSearchParams(location.hash.slice(1))];
+function fresh(login = null) {
+  for (const k of ['relayToken', 'relayLogin', 'relayName']) delete localStorage[k];
+  delete sessionStorage.loginMark;
+  if (login) Object.assign(localStorage, { relayLogin: login, relayName: 'ann' });
+  Object.assign(WS, { greet: ACK, refuse: null, reason: '', down: false });
+  navigated = null;
+}
+
+test('off localhost with no token and no login: the page is in view, Play opens no socket and the lamp says "log in to play"', async () => {
+  fresh();
+  location.hostname = 'pages.test';
+  try {
+    const socks = await page(`#s=${s}`);
+    assert.equal(document.body.hidden, false);
+    assert.deepEqual(socks, []);
+    assert.equal(byId.lamp.textContent, 'log in to play');
+    assert.equal(loginButton().textContent, 'Log in with GitHub');
+  } finally { location.hostname = 'localhost'; }
+});
+
+test('with neither on localhost, Play sends the empty token the dev relay takes, as before', async () => {
+  fresh();
+  const [ws] = await page(`#s=${s}`);
+  assert.deepEqual(ws.sent[0], { token: '' });
+});
+
+test('a load with login, name and the page\'s own mark keeps them, the rest of the fragment stays, the control shows the name; a login without the mark is not kept', async () => {
+  fresh();
+  sessionStorage.loginMark = 'm1';
+  await page(`#s=${s}&p=seed:7&mark=m1&login=L1&name=ann`, false);
+  assert.equal(localStorage.relayLogin, 'L1');
+  assert.equal(localStorage.relayName, 'ann');
+  assert.equal(sessionStorage.loginMark, undefined); // one use
+  assert.deepEqual(fragment(), [['s', s], ['p', 'seed:7']]);
+  assert.equal(loginText('login__name'), 'ann');
+  assert.equal(loginButton().textContent, 'Log out');
+  for (const link of [`#s=${s}&login=L2&name=bob`, `#s=${s}&mark=m3&login=L2&name=bob`]) { // a link from elsewhere: no mark, or another
+    fresh();
+    sessionStorage.loginMark = 'm2';
+    await page(link, false);
+    assert.equal(localStorage.relayLogin, undefined, link);
+    assert.equal(localStorage.relayName, undefined, link);
+    assert.deepEqual(fragment(), [['s', s]], link);
+    assert.equal(loginText('login__name'), '', link);
+    assert.equal(loginButton().textContent, 'Log in with GitHub', link);
+  }
+});
+
+test('the first frame is the login with a login and no token, the token with one; the login leaves in no other frame and in no address', async () => {
+  fresh('L1');
+  let [ws] = await page(`#s=${s}`);
+  assert.deepEqual(ws.sent[0], { login: 'L1' });
+  assert.equal(up(ws)[0].control, 'play');
+  screen(ws); ws.text({ deck: 0, chunk: {} });
+  stopButton('Lunch').click();
+  await settle();
+  assert.ok(!JSON.stringify(ws.sent.slice(1)).includes('L1'));
+  assert.ok(!location.hash.includes('L1'));
+  localStorage.relayToken = 'tok';
+  [ws] = await page(`#s=${s}`);
+  assert.deepEqual(ws.sent[0], { token: 'tok' });
+});
+
+test('Log in with GitHub keeps a mark for this tab and sends the browser to the relay\'s login with this address, fragment and mark included', async () => {
+  fresh();
+  await page(`#s=${s}&p=seed:7`, false);
+  loginButton().click();
+  const url = new URL(navigated);
+  assert.equal(url.origin + url.pathname, 'http://localhost:8765/login/github'); // ws://localhost:8765 with http for ws
+  const back = new URL(url.searchParams.get('back'));
+  assert.equal(back.origin + back.pathname, 'http://localhost:8000/v2.html');
+  assert.match(sessionStorage.loginMark, /^[0-9a-f]{32}$/);
+  assert.equal(localStorage.loginMark, undefined); // not shared with the other tabs: each keeps its own
+  assert.deepEqual([...new URLSearchParams(back.hash.slice(1))], [['s', s], ['p', 'seed:7'], ['mark', sessionStorage.loginMark]]);
+});
+
+test('a load with login_error: "login cancelled" for denied, "login failed" for any other, and the key leaves the address', async () => {
+  for (const [error, said] of [['denied', 'login cancelled'], ['failed', 'login failed'], ['x', 'login failed']]) {
+    fresh();
+    await page(`#s=${s}&login_error=${error}`, false);
+    assert.equal(byId.lamp.textContent, said);
+    assert.deepEqual(fragment(), [['s', s]]);
+  }
+});
+
+test('a close with 4403 at Play, mid-play and at a second deck stops the music, starts no reconnect, and the lamp names the moment', async () => {
+  const said = `time is up, back at ${hhmm(BACK)}`;
+  fresh('L1');
+  WS.refuse = 4403; WS.reason = BACK;
+  await page(`#s=${s}`); // at the first Play
+  assert.equal(byId.lamp.textContent, said);
+  WS.refuse = null;
+  let n = sockets.length;
+  mock.timers.tick(60_000); await settle();
+  assert.equal(sockets.length, n);
+
+  const [ws] = await page(`#s=${s}`); // mid-play
+  screen(ws); ws.text({ deck: 0, chunk: {} });
+  await settle();
+  assert.equal(byId.lamp.textContent, 'playing');
+  n = sockets.length;
+  ws.close(4403, BACK);
+  await settle();
+  assert.equal(byId.lamp.textContent, said);
+  mock.timers.tick(60_000); await settle();
+  assert.equal(sockets.length, n);
+  assert.equal(byId.stats.textContent, ''); // not playing
+  made.find(e => e.textContent === 'NEXT').click(); await settle();
+  assert.equal(sockets.length, n);
+
+  const [ws2] = await page(`#s=${s}`); // at a second deck
+  screen(ws2); ws2.text({ deck: 0, chunk: {} });
+  await settle();
+  WS.refuse = 4403;
+  made.find(e => e.textContent === 'NEXT').click();
+  await settle();
+  WS.refuse = null;
+  assert.equal(byId.lamp.textContent, said);
+  assert.equal(ws2.readyState, 3);
+  assert.ok(!up(ws2).some(f => f.control === 'reset'));
+  n = sockets.length;
+  mock.timers.tick(60_000); await settle();
+  assert.equal(sockets.length, n);
+});
+
+test('a 4401 on a login forgets it and the control asks for a new one; on a token it says "token rejected" and the page stays in view', async () => {
+  fresh('L1');
+  WS.refuse = 4401;
+  await page(`#s=${s}`);
+  assert.equal(byId.lamp.textContent, 'logged out, log in again');
+  assert.equal(localStorage.relayLogin, undefined);
+  assert.equal(localStorage.relayName, undefined);
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+  fresh();
+  localStorage.relayToken = 'tok';
+  WS.refuse = 4401;
+  await page(`#s=${s}`);
+  assert.equal(byId.lamp.textContent, 'token rejected');
+  assert.equal(localStorage.relayToken, undefined);
+  assert.equal(document.body.hidden, false);
+  WS.refuse = null;
+});
+
+test('Log out sends {"logout"} as the first frame of a new socket, closes the deck on the login and forgets it, also with no relay', async () => {
+  fresh('L1');
+  const [ws] = await page(`#s=${s}`);
+  const n = sockets.length;
+  loginButton().click();
+  await settle();
+  assert.equal(sockets.length, n + 1);
+  assert.deepEqual(sockets.at(-1).sent, [{ logout: 'L1' }]);
+  assert.equal(ws.readyState, 3);
+  assert.equal(localStorage.relayLogin, undefined);
+  assert.equal(localStorage.relayName, undefined);
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+  assert.equal(loginText('login__name'), '');
+  mock.timers.tick(60_000); await settle();
+  assert.equal(sockets.length, n + 1); // the closed deck does not reconnect
+
+  fresh('L2');
+  await page(`#s=${s}`, false);
+  WS.down = true;
+  loginButton().click();
+  await settle();
+  assert.equal(localStorage.relayLogin, undefined);
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+  WS.down = false;
+});
+
+test('a left frame shows the minutes left, counted down by the page\'s clock while the socket is open', async () => {
+  fresh('L1');
+  WS.greet = [{ deck: 0, left: 3000 }, ...ACK]; // the relay says the time left before its ack
+  const [ws] = await page(`#s=${s}`);
+  WS.greet = ACK;
+  mock.timers.tick(500); await settle();
+  assert.equal(loginText('login__left'), '50 min left');
+  mock.timers.tick(120_000); await settle();
+  assert.equal(loginText('login__left'), '48 min left');
+  ws.text({ deck: 0, left: 600 });
+  await settle();
+  assert.equal(loginText('login__left'), '10 min left');
+  byId.stop.click(); ws.close();
+  mock.timers.tick(500); await settle();
+  assert.equal(loginText('login__left'), '');
+});
+
+test('Log out while Play waits on the relay: no play goes up, the lamp asks to log in again', async () => {
+  fresh('L1');
+  await page(`#s=${s}`, false);
+  const n = sockets.length;
+  byId.play.click(); // the socket opens; the relay has not answered
+  loginButton().click();
+  await settle();
+  const ws = sockets[n];
+  assert.deepEqual(ws.sent, [{ login: 'L1' }]); // its hello only: no play
+  assert.equal(ws.readyState, 3);
+  assert.equal(byId.lamp.textContent, 'logged out, log in again');
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+});
+
+test('a reconnect with no token and no login left (another tab logged out) says "log in to play"', async () => {
+  fresh('L1');
+  const [ws] = await page(`#s=${s}`);
+  screen(ws); ws.text({ deck: 0, chunk: {} });
+  await settle();
+  const n = sockets.length;
+  location.hostname = 'pages.test'; // off localhost, where no empty token goes up
+  try {
+    ws.close(1006); // the relay drops: a reconnect in 1 s
+    delete localStorage.relayLogin; delete localStorage.relayName;
+    mock.timers.tick(1000); await settle();
+    assert.equal(sockets.length, n);
+    assert.equal(byId.lamp.textContent, 'log in to play');
+    assert.equal(loginButton().textContent, 'Log in with GitHub');
+  } finally { location.hostname = 'localhost'; }
 });
