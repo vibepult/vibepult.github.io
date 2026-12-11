@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vibepult: privacy</title>
+  <style>
+    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.5 system-ui, sans-serif; color: #222; background: #fafafa; }
+    h1 { font-size: 1.6rem; } h2 { font-size: 1.15rem; margin-top: 1.6rem; }
+  </style>
+</head>
+<body>
+  <h1>Privacy</h1>
+  <p>vibepult is a music page, run by one person. This page says what it keeps about you, and why. Last changed: 2026-12-11.</p>
+
+  <h2>Without a login</h2>
+  <ul>
+    <li>The relay, the server that makes the music, sees your network address while you listen. It keeps only a keyed hash of it, to count your listening time. The address itself is never stored or logged.</li>
+    <li>Your browser makes a random id and keeps it in its own storage. The relay writes it into the log of each session.</li>
+  </ul>
+
+  <h2>With a login, GitHub or Google</h2>
+  <ul>
+    <li>The relay keeps your account's id at the provider (a number at GitHub, Google's account id at Google) and your name there (your GitHub user name, or the name of your Google account). It asks for nothing else: no mail address, no contacts, no access to your account. It keeps no token of the provider.</li>
+    <li>It keeps when the account was made, the last login, the time you listened and the number of sessions.</li>
+    <li>Your browser keeps your login, a random key, in its own storage. Log out ends it, in the browser and at the relay.</li>
+  </ul>
+
+  <h2>The session log</h2>
+  <p>For each session the relay keeps when it started and ended, every move of the controls, a note on the sound quality every 30 seconds, and a "sounds bad" mark if you press it. It is used to make the music better. It holds no audio and no network address.</p>
+
+  <h2>Who else sees it</h2>
+  <ul>
+    <li>GitHub Pages serves this page, Fly.io runs the relay, and DataStax Astra stores the data above. Each one sees your network address or this data while it does its job.</li>
+    <li>The page loads its fonts from Google Fonts, which sees your network address.</li>
+    <li>The music model gets only the music settings, never anything about you.</li>
+    <li>When you log in, GitHub or Google shows its own screen, under its own privacy policy.</li>
+    <li>No cookies, no ads, no analytics.</li>
+  </ul>
+
+  <h2>How long, and how to have it deleted</h2>
+  <p>The data is kept as long as the service runs. To have your account and its log deleted, write to <a href="mailto:vibepult@gmail.com">vibepult@gmail.com</a>. It is deleted within 30 days.</p>
+
+  <p><a href="./">Back to vibepult</a></p>
+</body>
+</html>
