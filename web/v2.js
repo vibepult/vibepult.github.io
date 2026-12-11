@@ -22,6 +22,8 @@
 // counted from Play and from each press; `p=reseed:<seconds>` pins the timer.
 // A visitor without a token logs in with GitHub through the relay and plays on that login for a limited time:
 // the login control, the time left, and the lamp when the time is up.
+// A visitor with neither plays without an account: the first frame carries the browser's own random id, the
+// relay gives a short time, and the output panel says before Play how long a listener gets, from the relay's /rules.
 import * as player from './player.js';
 import { MASTERING, at as travel } from './mastering.js';
 import { clockPosition, nearestStop, stopPosition, stopTweaks, builtin, tweakIds, restBoard, THEMES, FADERS, IDS, CHANGE, changeNotch, encodeState, decodeState, parseP, formatP } from './board.js';
@@ -37,6 +39,9 @@ const writeHash = (k, v) => { const h = hash(); v === null ? h.delete(k) : h.set
 // holds: a link with someone else's login and no mark logs nobody in. `login_error` says why there is no login. All
 // four leave the address, the rest of the fragment stays.
 const LOGIN_KEYS = ['login', 'name', 'mark', 'login_error'];
+const hex32 = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+// The anonymous id: made once, kept as a login is kept, sent only as a first frame (player.js).
+player.anonymous(localStorage.relayAnon ??= hex32());
 const loginError = hash().get('login_error');
 {
   const h = hash();
@@ -146,6 +151,7 @@ buildVolume();
 let leftAt = null; // ms when the login's time runs out, by this page's clock: from the relay's last `left` frame
 const login = buildLogin();
 drawLogin();
+readRules();
 const [clockButton, demoButton, dayName] = buildDay();
 const stops = spec().stops.map((s, i) => {
   const b = el('button', { class: 'stop', type: 'button', text: s.label, ...(s.hint && { title: s.hint }) });
@@ -155,7 +161,10 @@ const stops = spec().stops.map((s, i) => {
   return b;
 });
 $('play').addEventListener('click', play);
-$('stop').addEventListener('click', () => { if (player.isOpen()) { player.send({ s: share(), control: 'stop' }); playing = false; lamping = null; } });
+$('stop').addEventListener('click', () => {
+  if (player.leave()) { playing = false; lamping = null; return lamp('stopped'); } // in line: the socket closes, nothing reconnects
+  if (player.isOpen()) { player.send({ s: share(), control: 'stop' }); playing = false; lamping = null; }
+});
 // A listener's verdict with the desk as it was: labelled ground truth for the judges. The lamp line goes with the next chunk.
 $('bad').addEventListener('click', () => { if (!player.isOpen()) return; player.send({ s: share(), mark: 'bad' }); lamp('noted: sounds bad'); });
 // Same board, the next track of the crate, a new take, on a second deck cross-faded in. A word without a crate plays
@@ -313,14 +322,14 @@ function buildLogin() {
 function drawLogin() {
   const on = Boolean(localStorage.relayLogin);
   login.name.textContent = on ? localStorage.relayName ?? '' : '';
-  login.left.textContent = on && leftAt !== null && player.isOpen() ? `${Math.max(0, Math.ceil((leftAt - Date.now()) / 60_000))} min left` : '';
+  login.left.textContent = leftAt !== null && player.isOpen() ? `${Math.max(0, Math.ceil((leftAt - Date.now()) / 60_000))} min left` : '';
   login.button.textContent = on ? 'Log out' : 'Log in with GitHub';
 }
 
 // To the relay's GitHub login (its socket address with http for ws). It sends the browser back to this address, the
 // fragment and the mark included, with the login or `login_error` added.
 function logIn() {
-  const mark = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+  const mark = hex32();
   sessionStorage.loginMark = mark; // this tab's: another tab's login keeps its own
   const h = hash();
   h.set('mark', mark);
@@ -335,6 +344,23 @@ function logOut() {
   if (!player.isOpen()) playing = false;
   drawLogin();
   lamp('logged out');
+}
+
+// The relay's listening times, in one line of the output panel before Play: "Listening time is limited." until the
+// relay answers, and when it does not. The request carries nothing of the listener. A browser with a token: no line.
+// A line ends with the wait.
+async function readRules() {
+  const line = $('rules'), text = t => { line.textContent = localStorage.relayToken || !t ? '' : `${t} When every stream is taken, you wait in line.`; line.hidden = !line.textContent; };
+  const fits = r => r === null || (Number.isFinite(r?.seconds) && Number.isFinite(r?.back));
+  text('Listening time is limited.');
+  try {
+    const res = await fetch(`${player.RELAY.replace(/^ws/, 'http')}/rules`, { credentials: 'omit' });
+    const { anon, login } = res.ok ? await res.json() : {};
+    if (!fits(anon) || !fits(login)) return;
+    const min = s => Math.floor(s / 60);
+    text([anon && `Without a login you get ${min(anon.seconds)} minutes, then a break of ${min(anon.back)}.`,
+      login && `With a login you get ${min(login.seconds)} minutes.`].filter(Boolean).join(' '));
+  } catch { /* no relay: the line stays */ }
 }
 
 // The moment the relay gives the time back (UTC ISO 8601), as local hours and minutes.
@@ -362,12 +388,13 @@ function showTweaks(i) {
 
 // The relay socket, opened on the first click: true once open, false after the lamp has said why not.
 async function connected() {
+  if (player.waits()) { lamp(player.place() === null ? 'reconnecting' : inLine(player.place())); return false; } // in line: no second socket; null while it redials
   if (player.isConnecting()) { lamp('still connecting, hold on'); return false; } // a second click while the relay cold-starts
   if (player.isOpen()) return true;
-  if (!player.hello()) { lamp('log in to play'); return false; } // off localhost with no token and no login: no socket
   lamp('connecting to relay');
   try { await player.connect(player.RELAY, onFrame); return true; }
   catch (e) {
+    if (e.code === 'stopped') return false; // Stop while in line: the Stop handler said so
     if (e.code === 4401) refused(e.via);
     else lamp(e.code === 4403 ? timeUp(e.reason) : e.code === 4429 ? 'relay busy, try later' : `no relay at ${player.RELAY}`);
     return false;
@@ -414,13 +441,14 @@ function monitor(extra = notes) {
 
 function onFrame(m) {
   if (m.screen) return onScreen(m.screen);
-  if ('left' in m) { leftAt = Date.now() + m.left * 1000; return drawLogin(); } // the login's time left, in seconds
+  if ('left' in m) { leftAt = Date.now() + m.left * 1000; return drawLogin(); } // the listener's time left, in seconds
   if (m.status) {
     // Follow the relay both ways: Lyria's connect can report "stopped" before a play lands.
     if (m.status === 'playing') playing = true;
     if (['stopped', 'closed', 'unauthorized', 'busy', 'timeup'].includes(m.status)) playing = false;
     $('lamp').classList.toggle('crossfading', m.status === 'crossfading');
     if (m.status === 'unauthorized') return refused(m.via);
+    if (m.status === 'wait') { drawLogin(); return lamp(inLine(m.place)); }
     if (m.status === 'busy') return lamp('relay busy, try later');
     if (m.status === 'timeup') return lamp(timeUp(m.back));
     if (m.status === 'crossfading') return lamp(`crossfading${screen ? ` to ${screen.bpm} bpm` : ''}`);
@@ -446,6 +474,9 @@ function onScreen(sc) {
   render();
   if (sc.cross && key === releaseKey && playing && player.isOpen()) send('play', player.cross);
 }
+
+// The relay put the socket in line: 1 is the next to be taken.
+const inLine = place => `every stream is taken, place ${place} in line`;
 
 function lamp(text) {
   $('lamp').textContent = text;

@@ -74,7 +74,9 @@ globalThis.AudioContext = class {
   createDynamicsCompressor = () => ({ ...node(), threshold: {}, knee: {}, ratio: {}, attack: {}, release: {} });
 };
 let days = {}; // GET /days/<id>
-globalThis.fetch = async url => {
+let rules = null; const asked = []; // GET /rules: the relay's answer (null: none), and each request with its options
+globalThis.fetch = async (url, opts) => {
+  if (url.endsWith('/rules')) { asked.push([url, opts]); return rules ? { ok: true, json: async () => rules } : { ok: false, status: 503 }; }
   const id = decodeURIComponent(url.split('/days/')[1] ?? '');
   if (url.endsWith('bands.json')) return { ok: true, status: 200, json: async () => ({ bands: [] }) };
   return days[id] ? { ok: true, json: async () => days[id] } : { ok: false, status: 404 };
@@ -393,23 +395,183 @@ const loginButton = () => made.find(e => e.className === 'switch');
 const loginText = cls => made.find(e => e.className === cls).textContent;
 const fragment = () => [...new URLSearchParams(location.hash.slice(1))];
 function fresh(login = null) {
-  for (const k of ['relayToken', 'relayLogin', 'relayName']) delete localStorage[k];
+  for (const k of ['relayToken', 'relayLogin', 'relayName', 'relayAnon']) delete localStorage[k];
   delete sessionStorage.loginMark;
   if (login) Object.assign(localStorage, { relayLogin: login, relayName: 'ann' });
   Object.assign(WS, { greet: ACK, refuse: null, reason: '', down: false });
   navigated = null;
 }
 
-test('off localhost with no token and no login: the page is in view, Play opens no socket and the lamp says "log in to play"', async () => {
-  fresh();
+// An anonymous listener: off localhost with no token and no login.
+async function offLocal(fn) {
   location.hostname = 'pages.test';
-  try {
-    const socks = await page(`#s=${s}`);
+  try { await fn(); } finally { location.hostname = 'localhost'; }
+}
+
+test('off localhost with no token and no login: Play sends the browser\'s own id first, a reconnect, a second deck and a reload the same, in no other frame and no address', async () => {
+  fresh();
+  await offLocal(async () => {
+    const [ws] = await page(`#s=${s}`);
+    const id = localStorage.relayAnon;
+    assert.match(id, /^[0-9a-f]{32}$/);
+    assert.deepEqual(ws.sent[0], { anon: id });
+    assert.equal(up(ws)[0].control, 'play');
     assert.equal(document.body.hidden, false);
-    assert.deepEqual(socks, []);
-    assert.equal(byId.lamp.textContent, 'log in to play');
     assert.equal(loginButton().textContent, 'Log in with GitHub');
-  } finally { location.hostname = 'localhost'; }
+    screen(ws); ws.text({ deck: 0, chunk: {} });
+    await settle();
+    made.find(e => e.textContent === 'NEXT').click(); // a second deck
+    await settle();
+    const second = sockets.at(-1);
+    assert.notEqual(second, ws);
+    assert.deepEqual(second.sent[0], { anon: id });
+    const n = sockets.length;
+    second.close(1006); // the relay drops: a reconnect in 1 s
+    mock.timers.tick(1000); await settle();
+    assert.equal(sockets.length, n + 1);
+    assert.deepEqual(sockets.at(-1).sent[0], { anon: id });
+    assert.ok(!JSON.stringify([ws, second, sockets.at(-1)].flatMap(w => w.sent.slice(1))).includes(id));
+    assert.ok(!location.hash.includes(id));
+    assert.ok(!navigated);
+    let [again] = await page(`#s=${s}`); // a reload: the id is kept, not made again
+    assert.equal(localStorage.relayAnon, id);
+    assert.deepEqual(again.sent[0], { anon: id });
+    localStorage.relayLogin = 'L1'; // a login, then a token, are sent as before, not the id
+    [again] = await page(`#s=${s}`);
+    assert.deepEqual(again.sent[0], { login: 'L1' });
+    localStorage.relayToken = 'tok';
+    [again] = await page(`#s=${s}`);
+    assert.deepEqual(again.sent[0], { token: 'tok' });
+  });
+});
+
+test('a 4401 on the id says "log in to play", keeps the page in view and the id, and starts no reconnect', async () => {
+  fresh();
+  await offLocal(async () => {
+    WS.refuse = 4401;
+    await page(`#s=${s}`);
+    const id = localStorage.relayAnon;
+    assert.equal(byId.lamp.textContent, 'log in to play');
+    assert.equal(document.body.hidden, false);
+    assert.match(id, /^[0-9a-f]{32}$/);
+    const n = sockets.length;
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n);
+    WS.refuse = null;
+    const [ws] = await page(`#s=${s}`); // mid-play, the relay stops taking visitors
+    screen(ws); ws.text({ deck: 0, chunk: {} });
+    await settle();
+    ws.close(4401);
+    await settle();
+    assert.equal(byId.lamp.textContent, 'log in to play');
+    assert.equal(localStorage.relayAnon, id);
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n + 1);
+  });
+});
+
+test('a left frame shows a visitor the minutes left, counted down by the page\'s clock', async () => {
+  fresh();
+  await offLocal(async () => {
+    WS.greet = [{ deck: 0, left: 600 }, ...ACK];
+    const [ws] = await page(`#s=${s}`);
+    WS.greet = ACK;
+    mock.timers.tick(500); await settle();
+    assert.equal(loginText('login__left'), '10 min left');
+    mock.timers.tick(120_000); await settle();
+    assert.equal(loginText('login__left'), '8 min left');
+    byId.stop.click(); ws.close();
+    mock.timers.tick(500); await settle();
+    assert.equal(loginText('login__left'), '');
+  });
+});
+
+test('a close with 4403 on the id at Play, mid-play and at a second deck stops the music, starts no reconnect, and the lamp names the moment', async () => {
+  const said = `time is up, back at ${hhmm(BACK)}`;
+  fresh();
+  await offLocal(async () => {
+    WS.refuse = 4403; WS.reason = BACK;
+    await page(`#s=${s}`);
+    assert.equal(byId.lamp.textContent, said);
+    WS.refuse = null;
+    let n = sockets.length;
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n);
+
+    const [ws] = await page(`#s=${s}`);
+    screen(ws); ws.text({ deck: 0, chunk: {} });
+    await settle();
+    n = sockets.length;
+    ws.close(4403, BACK);
+    await settle();
+    assert.equal(byId.lamp.textContent, said);
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n);
+    assert.equal(byId.stats.textContent, '');
+
+    const [ws2] = await page(`#s=${s}`);
+    screen(ws2); ws2.text({ deck: 0, chunk: {} });
+    await settle();
+    WS.refuse = 4403;
+    made.find(e => e.textContent === 'NEXT').click();
+    await settle();
+    WS.refuse = null;
+    assert.equal(byId.lamp.textContent, said);
+    assert.equal(ws2.readyState, 3);
+    n = sockets.length;
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n);
+  });
+});
+
+test('a close with 4429 on the id says "relay busy, try later"', async () => {
+  fresh();
+  await offLocal(async () => {
+    WS.refuse = 4429;
+    await page(`#s=${s}`);
+    WS.refuse = null;
+    assert.equal(byId.lamp.textContent, 'relay busy, try later');
+  });
+});
+
+test('the rules line: both times in order, one, none, each ending with the wait; "Listening time is limited." until and without an answer; no line with a token; the request carries nothing of the listener', async () => {
+  const WAIT = ' When every stream is taken, you wait in line.';
+  const line = async () => { await settle(); return byId.rules.hidden ? null : byId.rules.textContent; };
+  fresh('L1');
+  rules = { anon: { seconds: 600, back: 3600 }, login: { seconds: 3600, back: 3600 } };
+  asked.length = 0;
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), 'Without a login you get 10 minutes, then a break of 60. With a login you get 60 minutes.' + WAIT);
+  assert.deepEqual(asked, [['http://localhost:8765/rules', { credentials: 'omit' }]]); // the socket address with http for ws
+  rules = { anon: null, login: { seconds: 3599, back: 60 } };
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), 'With a login you get 59 minutes.' + WAIT);
+  rules = { anon: { seconds: 300, back: 1800 }, login: null };
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), 'Without a login you get 5 minutes, then a break of 30.' + WAIT);
+  rules = { anon: null, login: null };
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), null);
+  rules = null; // the relay does not answer
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), 'Listening time is limited.' + WAIT);
+  rules = { anon: { seconds: 'x' } }; // an answer that is not the rules
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), 'Listening time is limited.' + WAIT);
+  let answer;
+  rules = { anon: { seconds: 600, back: 3600 }, login: null };
+  const slow = globalThis.fetch;
+  globalThis.fetch = (url, opts) => url.endsWith('/rules') ? new Promise(r => { answer = () => r(slow(url, opts)); }) : slow(url, opts);
+  try {
+    await page(`#s=${s}`, false); // the relay wakes up: no answer yet
+    assert.equal(await line(), 'Listening time is limited.' + WAIT);
+    answer();
+    assert.equal(await line(), 'Without a login you get 10 minutes, then a break of 60.' + WAIT);
+  } finally { globalThis.fetch = slow; }
+  localStorage.relayToken = 'tok';
+  await page(`#s=${s}`, false);
+  assert.equal(await line(), null);
+  rules = null;
 });
 
 test('with neither on localhost, Play sends the empty token the dev relay takes, as before', async () => {
@@ -607,4 +769,111 @@ test('a reconnect with no token and no login left (another tab logged out) says 
     assert.equal(byId.lamp.textContent, 'log in to play');
     assert.equal(loginButton().textContent, 'Log in with GitHub');
   } finally { location.hostname = 'localhost'; }
+});
+
+// The line: a socket whose pool is full gets `{wait: place}` before its ack, then `left` when it is taken.
+const WAIT = [{ deck: 0, wait: 3 }];
+const TAKEN = [{ deck: 0, left: 600 }, ...ACK];
+const inLine = n => `every stream is taken, place ${n} in line`;
+const asBoth = async fn => { fresh('L1'); await fn(); fresh(); await offLocal(fn); }; // on a login, then anonymous
+
+test('in line, on a login and anonymous: the lamp says the place, a later wait the new one, nothing goes up, no minutes; a second Play opens nothing; taken, the board plays with no click', async () => {
+  await asBoth(async () => {
+    WS.greet = WAIT;
+    const [ws] = await page(`#s=${s}`);
+    WS.greet = ACK;
+    assert.equal(byId.lamp.textContent, inLine(3));
+    ws.text({ deck: 0, wait: 2 });
+    await settle();
+    assert.equal(byId.lamp.textContent, inLine(2));
+    mock.timers.tick(60_000); await settle(); // the clock's tick and the stats sent nothing either
+    assert.deepEqual(up(ws), []);
+    assert.equal(ws.sent.length, 1);
+    assert.equal(loginText('login__left'), '');
+    const n = sockets.length;
+    byId.lamp.textContent = '';
+    byId.play.click(); await settle();
+    assert.equal(sockets.length, n);
+    assert.equal(byId.lamp.textContent, inLine(2));
+    ws.say(TAKEN); await settle();
+    const [frame] = up(ws);
+    assert.equal(frame.control, 'play');
+    assert.equal(frame.board.s, s);
+    mock.timers.tick(500); await settle(); // the page's clock redraws the time left
+    assert.equal(loginText('login__left'), '10 min left');
+    assert.equal(sockets.length, n);
+  });
+});
+
+test('Stop in line closes the socket, the lamp says "stopped", nothing reconnects; Play again opens a socket', async () => {
+  await asBoth(async () => {
+    WS.greet = WAIT;
+    const [ws] = await page(`#s=${s}`);
+    WS.greet = ACK;
+    byId.stop.click(); await settle();
+    assert.equal(ws.readyState, 3);
+    assert.equal(byId.lamp.textContent, 'stopped');
+    const n = sockets.length;
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n);
+    assert.equal(byId.lamp.textContent, 'stopped');
+    byId.play.click(); await settle();
+    assert.equal(sockets.length, n + 1);
+    assert.equal(up(sockets.at(-1))[0].control, 'play');
+  });
+});
+
+test('a socket in line that drops: "reconnecting", then the same first frame on a new socket and the place again', async () => {
+  await asBoth(async () => {
+    WS.greet = WAIT;
+    const [ws] = await page(`#s=${s}`);
+    const n = sockets.length;
+    ws.close(1006); await settle();
+    assert.match(byId.lamp.textContent, /^reconnecting/);
+    byId.play.click(); await settle(); // a Play during the redial: no stale place, no second socket
+    assert.equal(byId.lamp.textContent, 'reconnecting');
+    assert.equal(sockets.length, n);
+    mock.timers.tick(1000); await settle();
+    WS.greet = ACK;
+    assert.equal(sockets.length, n + 1);
+    assert.deepEqual(sockets.at(-1).sent, [ws.sent[0]]);
+    assert.equal(byId.lamp.textContent, inLine(3));
+    sockets.at(-1).say(TAKEN); await settle();
+    assert.equal(up(sockets.at(-1))[0].control, 'play');
+  });
+});
+
+test('a reconnect mid-play put in line shows the place, and the last board plays when it is taken', async () => {
+  await asBoth(async () => {
+    const [ws] = await page(`#s=${s}`);
+    screen(ws); ws.text({ deck: 0, chunk: {} }); await settle();
+    const played = lastBoard(ws);
+    WS.greet = WAIT;
+    ws.close(1006);
+    mock.timers.tick(30_000); await settle(); // the reconnect's backoff, which earlier tests may have grown
+    WS.greet = ACK;
+    const again = sockets.at(-1);
+    assert.notEqual(again, ws);
+    assert.equal(byId.lamp.textContent, inLine(3));
+    assert.deepEqual(up(again), []);
+    again.say(TAKEN); await settle();
+    const [frame] = up(again);
+    assert.equal(frame.control, 'play');
+    assert.deepEqual({ p: '', ...frame.board }, played);
+  });
+});
+
+test('Log out while in line: no play goes up, the lamp asks to log in again, nothing dials again', async () => {
+  fresh('L1');
+  WS.greet = WAIT;
+  const [ws] = await page(`#s=${s}`);
+  WS.greet = ACK;
+  assert.equal(byId.lamp.textContent, inLine(3));
+  loginButton().click(); await settle();
+  assert.equal(ws.readyState, 3);
+  assert.deepEqual(ws.sent, [{ login: 'L1' }]);
+  assert.equal(byId.lamp.textContent, 'logged out, log in again');
+  const n = sockets.length;
+  mock.timers.tick(60_000); await settle();
+  assert.equal(sockets.length, n);
 });

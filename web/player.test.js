@@ -477,3 +477,275 @@ test('a send after a 4403 hung up the deck goes nowhere and does not throw', asy
   p.send({ s: 'b', board: { ...board, s: 'b' } }); // the page's steer, armed before the close
   assert.equal(sockets.at(-1).sent.length, n);
 });
+
+// An anonymous listener: only a page that gives an id (v2.js) sends one, and only off localhost with no token
+// and no login. Each test loads its own copy of the module.
+const anonymous = () => { location.hash = ''; for (const k of ['relayToken', 'relayLogin', 'relayName', 'relayAnon']) delete localStorage[k]; WS.refuse = undefined; WS.reason = ''; };
+const ID = 'a'.repeat(32);
+
+test('the first frame with neither is the id, a reconnect and a second deck send the same, a token and a login still win; a page that gives no id (v1) has nothing to play on and makes none', async () => {
+  anonymous();
+  const p = await import('./player.js?anon');
+  assert.equal(p.hello(), null); // v1 gives no id
+  assert.deepEqual(Object.keys(localStorage), []);
+  p.anonymous(ID);
+  await p.connect('ws://x', () => {});
+  assert.deepEqual(sockets.at(-1).sent[0], { anon: ID });
+  p.send({ s: 'a', board, control: 'play' });
+  await p.cross({ s: 'b', board, control: 'play' });
+  assert.deepEqual(sockets.at(-1).sent[0], { anon: ID });
+  const n = sockets.length;
+  sockets.at(-1).close(1006);
+  await tick(1000);
+  assert.equal(sockets.length, n + 1);
+  assert.deepEqual(sockets.at(-1).sent, [{ anon: ID }, { deck: 0, board, control: 'play' }]);
+  assert.ok(!JSON.stringify(sockets.slice(-3).flatMap(ws => ws.sent.slice(1))).includes(ID)); // in no other frame
+  localStorage.relayLogin = 'L1';
+  assert.deepEqual(p.hello(), { login: 'L1' });
+  localStorage.relayToken = 'sekret';
+  assert.deepEqual(p.hello(), { token: 'sekret' });
+});
+
+test('4401 on the id: refused on "anon", the id kept, no reconnect; at a second deck the anonymous decks close', async () => {
+  anonymous();
+  const p = await import('./player.js?anon401'), seen = [];
+  p.anonymous(ID);
+  WS.refuse = 4401;
+  await assert.rejects(p.connect('ws://x', () => {}), { code: 4401, via: 'anon' });
+  WS.refuse = undefined;
+  await p.connect('ws://x', m => seen.push(m));
+  p.send({ s: 'a', board, control: 'play' });
+  const playing = sockets.at(-1), n = sockets.length;
+  WS.refuse = 4401;
+  await p.cross({ s: 'b', board, control: 'play' });
+  WS.refuse = undefined;
+  assert.equal(playing.closed, true);
+  assert.ok(!playing.sent.some(f => f.control === 'reset'));
+  assert.deepEqual(seen.at(-1), { status: 'unauthorized', via: 'anon' });
+  await tick(60_000);
+  assert.equal(sockets.length, n + 1);
+});
+
+test('a deck on a login whose login is gone reconnects on nothing, not on the id', async () => {
+  loggedIn();
+  const p = await import('./player.js?loginGone'), seen = [];
+  p.anonymous(ID);
+  await p.connect('ws://x', m => seen.push(m));
+  p.send({ s: 'a', board, control: 'play' });
+  const n = sockets.length;
+  delete localStorage.relayLogin; // another tab logged out
+  sockets.at(-1).close(1006);
+  await tick(1000);
+  assert.equal(sockets.length, n);
+  assert.deepEqual(seen.at(-1), { status: 'unauthorized', via: null });
+});
+
+// The line: a socket whose pool is full gets `{wait: place}` before its ack, then `left` when it is taken.
+const WAIT = [{ deck: 0, wait: 3 }];
+const TAKEN = [{ deck: 0, left: 600 }, { deck: 0, status: 'connecting' }];
+
+test('a wait before the ack: the place goes to the page, nothing is sent, a later wait the new place, a second Play no second socket; taken, the Play resolves', async () => {
+  loggedIn();
+  const p = await import('./player.js?wait'), seen = [];
+  WS.greet = WAIT;
+  let done = false;
+  const a = p.connect('ws://x', m => seen.push(m)).then(() => { done = true; });
+  await tick(0);
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const ws = sockets.at(-1), n = sockets.length;
+  assert.deepEqual(seen, [{ status: 'wait', place: 3 }]);
+  assert.equal(p.place(), 3);
+  assert.ok(!done && !p.isOpen());
+  p.send({ s: 'a', board, control: 'play' }); // no deck yet: goes nowhere
+  ws.text({ deck: 0, wait: 2 });
+  assert.deepEqual(seen.at(-1), { status: 'wait', place: 2 });
+  assert.equal(p.place(), 2);
+  p.connect('ws://x', () => {});
+  await tick(0);
+  assert.equal(sockets.length, n);
+  assert.deepEqual(ws.sent, [{ login: 'L1' }]);
+  ws.say(TAKEN);
+  await a;
+  assert.ok(p.isOpen());
+  assert.equal(p.place(), null);
+  assert.deepEqual(seen.slice(-2), [{ deck: 0, left: 600 }, { deck: 0, status: 'connecting' }]);
+});
+
+test('Stop while in line: the socket closes, the Play rejects "stopped", nothing reconnects', async () => {
+  anonymous();
+  const p = await import('./player.js?waitStop');
+  p.anonymous(ID);
+  WS.greet = WAIT;
+  const a = p.connect('ws://x', () => {});
+  await tick(0);
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const ws = sockets.at(-1), n = sockets.length;
+  assert.equal(p.leave(), true);
+  assert.equal(ws.closed, true);
+  await assert.rejects(a, { code: 'stopped' });
+  assert.equal(p.place(), null);
+  assert.equal(p.leave(), false);
+  await tick(60_000);
+  assert.equal(sockets.length, n);
+  assert.ok(!p.isConnecting());
+});
+
+test('a waiting socket that drops is dialled again with the same first frame, 1 s then 2 s, and shows the place; a 4429 ends the wait', async () => {
+  anonymous();
+  const p = await import('./player.js?waitDrop'), seen = [];
+  p.anonymous(ID);
+  WS.greet = WAIT;
+  const a = p.connect('ws://x', m => seen.push(m));
+  await tick(0);
+  const n = sockets.length;
+  sockets.at(-1).close(1006);
+  assert.deepEqual(seen.at(-1), { status: 'reconnecting', reason: 'relay closed' });
+  assert.ok(p.waits());
+  assert.equal(p.place(), null); // no place is known while it redials
+  WS.refuse = 1006; // no relay at the first try
+  await tick(1000);
+  assert.equal(sockets.length, n + 1);
+  WS.refuse = undefined;
+  await tick(1000); // 2 s: nothing yet
+  assert.equal(sockets.length, n + 1);
+  await tick(1000);
+  assert.equal(sockets.length, n + 2);
+  assert.deepEqual(sockets.at(-1).sent, [{ anon: ID }]);
+  assert.deepEqual(seen.at(-1), { status: 'wait', place: 3 });
+  assert.equal(p.place(), 3);
+  sockets.at(-1).close(4429); // a newer socket of the same listener took the place
+  await assert.rejects(a, { code: 4429 });
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  assert.equal(p.place(), null);
+  await tick(60_000);
+  assert.equal(sockets.length, n + 2);
+});
+
+test('a reconnect mid-play put in line shows the place, and replays the last board with play when taken; Stop in line ends it', async () => {
+  loggedIn();
+  const p = await import('./player.js?waitReconnect'), seen = [];
+  await p.connect('ws://x', m => seen.push(m));
+  p.send({ s: 'a', board, control: 'play' });
+  WS.greet = WAIT;
+  sockets.at(-1).close(1006);
+  await tick(1000);
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const ws = sockets.at(-1);
+  assert.deepEqual(seen.at(-1), { status: 'wait', place: 3 });
+  assert.deepEqual(ws.sent, [{ login: 'L1' }]);
+  ws.say(TAKEN);
+  await tick(0);
+  assert.deepEqual(ws.sent, [{ login: 'L1' }, { deck: 0, board, control: 'play' }]);
+  assert.ok(p.isOpen());
+  WS.greet = WAIT; // again, and Stop while it waits
+  ws.close(1006);
+  await tick(1000);
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const n = sockets.length;
+  assert.equal(p.leave(), true);
+  assert.equal(sockets.at(-1).closed, true);
+  await tick(60_000);
+  assert.equal(sockets.length, n);
+  assert.deepEqual(sockets.at(-1).sent, [{ login: 'L1' }]);
+});
+
+test('a second deck put in line is closed, and its move lands as a reset on the playing deck', async () => {
+  loggedIn();
+  const p = await import('./player.js?waitSecond'), seen = [];
+  await p.connect('ws://x', m => seen.push(m));
+  p.send({ s: 'a', board, control: 'play' });
+  const playing = sockets.at(-1);
+  WS.greet = WAIT;
+  await p.cross({ s: 'b', board, control: 'play' });
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const second = sockets.at(-1);
+  assert.notEqual(second, playing);
+  assert.equal(second.closed, true);
+  assert.deepEqual(second.sent, [{ login: 'L1' }]);
+  assert.equal(playing.sent.at(-1).control, 'reset');
+  assert.equal(p.place(), null);
+  assert.ok(!seen.some(m => m.status === 'wait'));
+  assert.ok(p.isOpen());
+  const n = sockets.length;
+  await tick(60_000);
+  assert.equal(sockets.length, n);
+});
+
+test('Log out while in line on the login: the wait ends refused 4401 on "login", the socket closes, nothing dials again; also when another tab logs out', async () => {
+  loggedIn();
+  const p = await import('./player.js?waitLogout');
+  WS.greet = WAIT;
+  const a = p.connect('ws://x', () => {});
+  await tick(0);
+  const ws = sockets.at(-1);
+  p.logout();
+  await assert.rejects(a, { code: 4401, via: 'login' });
+  assert.equal(ws.closed, true);
+  assert.equal(p.place(), null);
+  let n = sockets.length; // the logout's own socket included
+  await tick(60_000);
+  assert.equal(sockets.length, n);
+
+  loggedIn();
+  const b = p.connect('ws://x', () => {});
+  await tick(0);
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const other = sockets.at(-1);
+  delete localStorage.relayLogin; // another tab logs out
+  other.text({ deck: 0, wait: 2 });
+  await assert.rejects(b, { code: 4401, via: 'login' });
+  assert.equal(other.closed, true);
+  assert.equal(p.place(), null);
+  n = sockets.length;
+  await tick(60_000);
+  assert.equal(sockets.length, n);
+});
+
+test('Play while a mid-play reconnect opens: the newer socket waits in line, the older one closed 4429 says nothing, the newer plays when taken', async () => {
+  loggedIn();
+  const p = await import('./player.js?waitRace'), seen = [];
+  await p.connect('ws://x', m => seen.push(m));
+  p.send({ s: 'a', board, control: 'play' });
+  WS.greet = []; // the reconnect's socket opens and hears nothing yet
+  sockets.at(-1).close(1006);
+  await tick(1000);
+  const older = sockets.at(-1);
+  WS.greet = WAIT;
+  const a = p.connect('ws://x', m => seen.push(m)); // Play meanwhile
+  await tick(0);
+  WS.greet = [{ deck: 0, status: 'connecting' }];
+  const newer = sockets.at(-1);
+  assert.notEqual(newer, older);
+  older.close(4429); // the relay gives the place to the newer socket
+  await tick(0);
+  assert.ok(!seen.some(m => m.status === 'busy'));
+  assert.deepEqual(seen.at(-1), { status: 'wait', place: 3 });
+  assert.equal(p.place(), 3);
+  newer.say(TAKEN);
+  await a;
+  assert.ok(p.isOpen());
+});
+
+test('Play while a reconnect dials with no relay: both fail, and the reconnect still dials again', async () => {
+  loggedIn();
+  const p = await import('./player.js?raceDown');
+  await p.connect('ws://x', () => {});
+  p.send({ s: 'a', board, control: 'play' });
+  WS.refuse = 1006; // the relay is down
+  sockets.at(-1).close(1006);
+  mock.timers.tick(999);
+  const n = sockets.length;
+  WS.refuse = undefined; WS.greet = []; // the Play's socket opens and hangs
+  const a = p.connect('ws://x', () => {}).catch(e => e); // Play just before the reconnect dials
+  await tick(0);
+  WS.refuse = 1006;
+  await tick(1); // the reconnect dials and is refused while the Play's connect is in flight
+  assert.equal(sockets.length, n + 2);
+  sockets[n].close(1006); // then the Play's socket drops too
+  assert.equal((await a).code, 1006);
+  WS.refuse = undefined; WS.greet = [{ deck: 0, status: 'connecting' }];
+  await tick(2000); // the reconnect dials again: the relay is back
+  assert.equal(sockets.length, n + 3);
+  assert.deepEqual(sockets.at(-1).sent, [{ login: 'L1' }, { deck: 0, board, control: 'play' }]);
+  assert.ok(p.isOpen());
+});

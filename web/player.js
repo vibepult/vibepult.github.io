@@ -31,11 +31,14 @@ if (frag.has("token")) {
 document.body.hidden = false;
 
 // The first frame of a socket: the token, else the login, which v2.js keeps, else on localhost an empty token,
-// which the dev relay takes. Null: nothing to play on.
+// which the dev relay takes, else the browser's anonymous id, which only v2.js gives. Null: nothing to play on.
+let anonId = null;
+export const anonymous = (id) => { anonId = id; };
 export function hello() {
   if (localStorage.relayToken) return { token: localStorage.relayToken };
   if (localStorage.relayLogin) return { login: localStorage.relayLogin };
-  return local() ? { token: "" } : null;
+  if (local()) return { token: "" };
+  return anonId ? { anon: anonId } : null;
 }
 // A token or a login the relay refused (4401) is forgotten: the one in `first`, not another that the browser holds by
 // now (another tab logged in meanwhile).
@@ -79,31 +82,68 @@ export function connect(relay, status) {
 
 // Resolves on the relay's first frame (its ack to our hello), rejects with the close code (e.code) before that:
 // 4401 unauthorized, 4403 time used up (e.reason: when it is back), 4429 busy, 1006 no relay. `e.via` and `d.via`
-// say what the socket played on: "token" or "login".
+// say what the socket played on: "token", "login" or "anon".
 // Two 4401s are the page's own, as the relay would say them: nothing to play on, which opens no socket (`via`
 // null); and a login that this browser forgot before the relay's ack (Log out, here or in another tab), which closes
 // that socket.
-function open() {
+// `was`: what the deck this one replaces played on (a reconnect, a second deck). A deck on a token or a login that the
+// browser no longer holds is not replaced by an anonymous one: nothing to play on, as before #169.
+// The line: a socket whose pool is full gets `{wait: place}` before its ack, again at each new place, and then
+// `left` when the relay takes it. A wait is no ack: the open stays pending, the page sends nothing and hears the place
+// as a "wait" status. A waiting socket that drops with no refusal is dialled again with the same first frame, 1 s
+// doubling to 30, until it is taken or leave() (Stop) ends the wait, which rejects with code "stopped". A second deck
+// (`second`) does not wait: it closes and rejects with code "wait", so cross() lands its move as a reset.
+let waiting = null; // the deck whose socket waits in line
+export const waits = () => waiting !== null;
+export const place = () => waiting?.place ?? null; // null while the waiting socket redials: no place is known then
+export function leave() {
+  if (!waiting) return false;
+  last.playing = false; // a reconnect that waited: nothing replays
+  waiting.leave();
+  return true;
+}
+
+function open(was = null, second = false) {
   const first = hello();
-  if (!first) return Promise.reject(Object.assign(new Error("no token, no login"), { code: 4401, via: null }));
-  const d = { ws: new WebSocket(url), bus: null, nextStart: 0, live: false, prime: true, onfirst: null, via: first.login ? "login" : "token" };
-  d.ws.binaryType = "arraybuffer";
+  if (!first || (first.anon && was && was !== "anon")) return Promise.reject(Object.assign(new Error("no token, no login"), { code: 4401, via: null }));
+  const d = { ws: null, bus: null, nextStart: 0, live: false, prime: true, onfirst: null, via: first.login ? "login" : first.anon ? "anon" : "token", place: null, left: false };
   return new Promise((ok, fail) => {
-    let acked = false;
-    d.ws.onopen = () => d.ws.send(JSON.stringify(first));
-    d.ws.onmessage = (ev) => {
-      if (acked && d !== deck && d !== fading) return close(d);  // orphaned by two opens in flight: nobody steers it, nobody hears it
-      if (typeof ev.data !== "string") return d.live && enqueue(d, ev.data);
-      const m = JSON.parse(ev.data);
-      if (!acked && first.login && localStorage.relayLogin !== first.login) { fail(Object.assign(new Error("logged out"), { code: 4401, via: "login" })); return close(d); }
-      if (!acked) { acked = true; ok(d); }
-      if (m.status === "reconnecting") d.prime = true;  // the gap that follows is expected, not counted
-      if (d === deck || "left" in m) onstatus(m);  // a fading deck's status is nobody's business; the time left is the login's, whichever deck says it
+    let acked = false, pause = 1000, retry = null;
+    const refuse = (code, reason) => { if (waiting === d) waiting = null; fail(Object.assign(new Error("relay closed"), { code, reason, via: d.via })); };
+    d.leave = (code = "stopped") => { d.left = true; clearTimeout(retry); refuse(code); if (d.ws.readyState !== WebSocket.CLOSED) d.ws.close(); };
+    const dial = () => {
+      d.ws = new WebSocket(url);
+      d.ws.binaryType = "arraybuffer";
+      d.ws.onopen = () => d.ws.send(JSON.stringify(first));
+      d.ws.onmessage = (ev) => {
+        if (acked && d !== deck && d !== fading) return close(d);  // orphaned by two opens in flight: nobody steers it, nobody hears it
+        if (typeof ev.data !== "string") return d.live && enqueue(d, ev.data);
+        const m = JSON.parse(ev.data);
+        if (!acked && first.login && localStorage.relayLogin !== first.login) { d.left = true; refuse(4401); return close(d); }
+        if (!acked && "wait" in m) {
+          if (second) { d.left = true; refuse("wait"); return close(d); }  // a second deck gives up: the move lands as a reset
+          if (d.left) return;
+          d.place = m.wait; waiting = d;
+          return onstatus({ status: "wait", place: m.wait });
+        }
+        if (!acked) { acked = true; if (waiting === d) waiting = null; ok(d); }
+        if (m.status === "reconnecting") d.prime = true;  // the gap that follows is expected, not counted
+        if (d === deck || "left" in m) onstatus(m);  // a fading deck's status is nobody's business; the time left is the listener's, whichever deck says it
+      };
+      // onerror needs no handler: a close always follows it
+      d.ws.onclose = (ev) => onclose(ev);
     };
-    // onerror needs no handler: a close always follows it
-    d.ws.onclose = (ev) => {
+    const onclose = (ev) => {
       if (ev.code === 4401) forget(first);
-      if (!acked) return fail(Object.assign(new Error("relay closed"), { code: ev.code, reason: ev.reason, via: d.via }));
+      if (!acked && d.left) return refuse("stopped");
+      if (!acked && waiting === d && ![4401, 4403, 4429].includes(ev.code)) {
+        d.place = null;
+        onstatus({ status: "reconnecting", reason: "relay closed" });
+        retry = setTimeout(dial, pause);
+        pause = Math.min(pause * 2, 30000);
+        return;
+      }
+      if (!acked) return refuse(ev.code, ev.reason);
       if (d !== deck) return;
       if (ev.code === 4403) return timeUp(ev.reason);
       if (ev.code === 4401 || ev.code === 4429) return onstatus(ev.code === 4401 ? { status: "unauthorized", via: d.via } : { status: "busy" });
@@ -111,6 +151,7 @@ function open() {
       onstatus({ status: "reconnecting", reason: "relay closed" });
       reconnect();
     };
+    dial();
   });
 }
 
@@ -122,21 +163,22 @@ function hangUp(d) {
   close(d);
 }
 
-// The login's time is used up, said by a 4403 at any socket: every deck stops at once, nothing reconnects, and
-// the page learns when the time is back (`back`, UTC ISO 8601).
+// The listener's time is used up, said by a 4403 at any socket: every deck stops at once, nothing
+// reconnects, and the page learns when the time is back (`back`, UTC ISO 8601).
 function timeUp(back) {
   for (const d of [deck, fading]) if (d) hangUp(d);
   onstatus({ status: "timeup", back });
 }
 
-const hangUpLogin = () => { for (const d of [deck, fading]) if (d?.via === "login") hangUp(d); };
+const hangUpVia = (via) => { for (const d of [deck, fading]) if (d?.via === via) hangUp(d); };
 
 // Log out: the browser forgets the login and the name at once, the decks that play on it close, and a new
 // socket's first frame ends the login on the relay, which then closes it. With no relay to answer, the rest holds.
 export function logout() {
   const login = localStorage.relayLogin;
   forget({ login });
-  hangUpLogin();
+  hangUpVia("login");
+  if (waiting?.via === "login") waiting.leave(4401); // in line on the login: refused as a logout before the ack is
   if (!login) return;
   const ws = new WebSocket(RELAY);
   ws.onopen = () => ws.send(JSON.stringify({ logout: login }));
@@ -151,8 +193,10 @@ async function reconnect() {
   await new Promise((r) => setTimeout(r, delay));
   delay = Math.min(delay * 2, 30000);
   if (deck !== was || !last.playing) return;
-  try { deck = await open(); }
+  try { deck = await open(was.via); }
   catch (e) {
+    if (e.code === "stopped") return; // Stop while it waited in line
+    if (e.code === 4429 && (waiting || pending)) return; // a Play's newer socket waits or opens: the relay closed this one for it, and that one reports
     if (e.code === 4403) return timeUp(e.reason);
     if (e.code === 4401 || e.code === 4429) return onstatus(e.code === 4401 ? { status: "unauthorized", via: e.via } : { status: "busy" });
     return reconnect();
@@ -184,15 +228,16 @@ export function send(frame) {
 // that threw, and the deck's chunks piled up on one start time). A second cross() before the relay's ack waits for
 // that open, then takes the fade branch: its frame lands as a reset on the new deck, never as a third socket.
 // A new deck refused for time used up (4403) stops the music instead: no reset, no deck at all. So does one refused
-// for its login (4401): the decks on that login close, and the page hears it.
+// for its login or its anonymous id (4401): the decks on it close, and the page hears it.
+// A new deck that the relay puts in line (`wait`, #171) is given up: closed, and the move lands as the reset.
 export async function cross(frame) {
   if (opening) return opening.then(() => cross(frame));
   if (!deck) return; // hung up (time up, logged out) while this cross waited
   if (fading) return send({ ...frame, control: "reset" });
-  const next = await (opening = open().catch((e) => e));
+  const next = await (opening = open(deck.via, true).catch((e) => e));
   opening = null;
   if (next.code === 4403) return timeUp(next.reason);
-  if (next.code === 4401 && next.via === "login") { hangUpLogin(); return onstatus({ status: "unauthorized", via: "login" }); }
+  if (next.code === 4401 && (next.via === "login" || next.via === "anon")) { hangUpVia(next.via); return onstatus({ status: "unauthorized", via: next.via }); }
   if (!deck) { if (!(next instanceof Error)) close(next); return; } // hung up while it opened
   if (next instanceof Error) return send({ ...frame, control: "reset" });
   fading = deck; deck = next;
