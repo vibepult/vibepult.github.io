@@ -20,7 +20,7 @@
 // A stop is a crate of tracks: Reseed steps `track`, and the next caption of the stop's crate plays on the new
 // deck. The Change strip runs it: OFF, CLICK (its NEXT button only), or a new track every 5 down to 1 minute,
 // counted from Play and from each press; `p=reseed:<seconds>` pins the timer.
-// A visitor without a token logs in with GitHub through the relay and plays on that login for a limited time:
+// A visitor without a token logs in with GitHub or Google through the relay and plays on that login for a limited time:
 // the login control, the time left, and the lamp when the time is up.
 // A visitor with neither plays without an account: the first frame carries the browser's own random id, the
 // relay gives a short time, and the output panel says before Play how long a listener gets, from the relay's /rules.
@@ -34,7 +34,7 @@ const STEER_MS = 200, CLOCK_MS = 60_000, STATS_MS = 30_000;
 const hash = () => new URLSearchParams(location.hash.slice(1));
 const writeHash = (k, v) => { const h = hash(); v === null ? h.delete(k) : h.set(k, v); history.replaceState(null, '', '#' + h.toString().replace(/%2B/g, '+')); };
 
-// The relay's GitHub login sends the browser back here with `login` and `name` added to the fragment, beside the mark
+// The relay's login sends the browser back here with `login` and `name` added to the fragment, beside the mark
 // the page put there before it left (logIn). The page keeps them, as player.js keeps a token, only with the mark it
 // holds: a link with someone else's login and no mark logs nobody in. `login_error` says why there is no login. All
 // four leave the address, the rest of the fragment stays.
@@ -309,14 +309,16 @@ function buildDay() {
   return [clock, demoBtn, wrap.querySelector('.lever__name')];
 }
 
-// The login control, in the brand row: "Log in with GitHub", or the name, the time left while a socket is open, and
-// "Log out". Built once and redrawn as text, so a keyboard keeps its place on the button.
+// The login control, in the brand row: "Log in with GitHub" and "Log in with Google", or the name, the time left while
+// a socket is open, and "Log out". Built once and redrawn as text, so a keyboard keeps its place on the button.
 function buildLogin() {
   const name = el('span', { class: 'login__name' }), left = el('span', { class: 'login__left' });
   const button = el('button', { class: 'switch', type: 'button' });
-  button.addEventListener('click', () => localStorage.relayLogin ? logOut() : logIn());
-  $('login').append(name, left, button);
-  return { name, left, button };
+  const google = el('button', { class: 'switch', type: 'button', text: 'Log in with Google' });
+  button.addEventListener('click', () => localStorage.relayLogin ? logOut() : logIn('github'));
+  google.addEventListener('click', () => logIn('google'));
+  $('login').append(name, left, button, google);
+  return { name, left, button, google };
 }
 
 function drawLogin() {
@@ -324,17 +326,18 @@ function drawLogin() {
   login.name.textContent = on ? localStorage.relayName ?? '' : '';
   login.left.textContent = leftAt !== null && player.isOpen() ? `${Math.max(0, Math.ceil((leftAt - Date.now()) / 60_000))} min left` : '';
   login.button.textContent = on ? 'Log out' : 'Log in with GitHub';
+  login.google.hidden = on;
 }
 
-// To the relay's GitHub login (its socket address with http for ws). It sends the browser back to this address, the
-// fragment and the mark included, with the login or `login_error` added.
-function logIn() {
+// To the relay's login with `provider`, github or google (its socket address with http for ws). It sends the browser
+// back to this address, the fragment and the mark included, with the login or `login_error` added.
+function logIn(provider) {
   const mark = hex32();
   sessionStorage.loginMark = mark; // this tab's: another tab's login keeps its own
   const h = hash();
   h.set('mark', mark);
   const back = `${location.href.split('#')[0]}#${h.toString().replace(/%2B/g, '+')}`;
-  location.href = `${player.RELAY.replace(/^ws/, 'http')}/login/github?back=${encodeURIComponent(back)}`;
+  location.href = `${player.RELAY.replace(/^ws/, 'http')}/login/${provider}?back=${encodeURIComponent(back)}`;
 }
 
 // The decks that play on the login stop with it (player.js); a token's play on.

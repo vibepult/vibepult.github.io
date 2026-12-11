@@ -81,7 +81,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round
 .brand__name { margin: 0; font-family: var(--font-display); font-size: 28px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
 .brand__sub { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-3); }
 .switch { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--lcd); text-decoration: none; border: 1px solid var(--lcd); border-radius: 3px; padding: 2px 8px; } /* the other desk, same board */
-.login { margin-left: auto; display: flex; align-items: baseline; gap: 8px; font-size: 13px; color: var(--text-2); } /* v2: the GitHub login and the time left */
+.login { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: 8px; font-size: 13px; color: var(--text-2); } /* v2: the GitHub and Google logins and the time left */
 .login .switch { font-family: inherit; background: none; cursor: pointer; }
 /* Search: an LCD name display in the brand row (2026-10-09); type a band and the desk recalls it.
    Matches drop out of the field as lines of the same LCD, the active one lit like a pressed pad. */

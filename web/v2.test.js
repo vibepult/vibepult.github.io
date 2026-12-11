@@ -392,6 +392,7 @@ test('a filtered frame with text (dev mode) still shows the text and the reason'
 const BACK = '2026-12-10T15:04:05+00:00';
 const hhmm = iso => { const t = new Date(iso); return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`; };
 const loginButton = () => made.find(e => e.className === 'switch');
+const googleButton = () => made.find(e => e.className === 'switch' && e.textContent === 'Log in with Google');
 const loginText = cls => made.find(e => e.className === cls).textContent;
 const fragment = () => [...new URLSearchParams(location.hash.slice(1))];
 function fresh(login = null) {
@@ -628,6 +629,41 @@ test('Log in with GitHub keeps a mark for this tab and sends the browser to the 
   assert.match(sessionStorage.loginMark, /^[0-9a-f]{32}$/);
   assert.equal(localStorage.loginMark, undefined); // not shared with the other tabs: each keeps its own
   assert.deepEqual([...new URLSearchParams(back.hash.slice(1))], [['s', s], ['p', 'seed:7'], ['mark', sessionStorage.loginMark]]);
+});
+
+test('with no login the control shows Log in with GitHub and Log in with Google; with a login it shows the name and Log out only, and both again after it', async () => {
+  fresh();
+  await page(`#s=${s}`, false);
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+  assert.equal(googleButton().hidden, false);
+  assert.equal(made.filter(e => e.className === 'switch').length, 2);
+  fresh('L1');
+  await page(`#s=${s}`, false);
+  assert.equal(loginText('login__name'), 'ann');
+  assert.equal(loginButton().textContent, 'Log out');
+  assert.equal(googleButton().hidden, true);
+  loginButton().click();
+  await settle();
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+  assert.equal(googleButton().hidden, false);
+});
+
+test('Log in with Google keeps a mark for this tab and sends the browser to the relay\'s /login/google with this address, fragment and mark; the login it brings back is kept as GitHub\'s is', async () => {
+  fresh();
+  await page(`#s=${s}&p=seed:7`, false);
+  googleButton().click();
+  const url = new URL(navigated);
+  assert.equal(url.origin + url.pathname, 'http://localhost:8765/login/google');
+  const back = new URL(url.searchParams.get('back'));
+  assert.equal(back.origin + back.pathname, 'http://localhost:8000/v2.html');
+  assert.match(sessionStorage.loginMark, /^[0-9a-f]{32}$/);
+  assert.deepEqual([...new URLSearchParams(back.hash.slice(1))], [['s', s], ['p', 'seed:7'], ['mark', sessionStorage.loginMark]]);
+  await page(`${back.hash}&login=G1&name=Ann+Example`, false); // the relay's return
+  assert.equal(localStorage.relayLogin, 'G1');
+  assert.equal(loginText('login__name'), 'Ann Example');
+  assert.equal(loginButton().textContent, 'Log out');
+  assert.equal(googleButton().hidden, true);
+  assert.deepEqual(fragment(), [['s', s], ['p', 'seed:7']]);
 });
 
 test('a load with login_error: "login cancelled" for denied, "login failed" for any other, and the key leaves the address', async () => {
