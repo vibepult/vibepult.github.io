@@ -39,6 +39,8 @@ globalThis.AudioContext = class {
 };
 mock.timers.enable({ apis: ['setTimeout'] });
 const player = await import('./player.js');
+const MAIN = 'm'.repeat(32); // the anonymous id the copies below play on, as v2.js gives one
+player.anonymous(MAIN);
 const { MASTERING, makeup } = await import('./mastering.js');
 
 test('cross: the new deck fades in when its first chunk is scheduled, then the old deck closes', async () => {
@@ -85,25 +87,26 @@ test('cross during a fade: no third deck, the current deck takes the reset', asy
   assert.equal(sockets.length, 4);
 });
 
-test('token: from the fragment into storage, sent first, forgotten on 4401, close code on the rejection, the page stays in view', async () => {
-  assert.equal(replaced, '/v2.html#a=1'); // only the token leaves the URL
-  assert.equal(localStorage.relayToken, 'sekret');
-  assert.equal(document.body.hidden, false); // a token from the fragment: the module shows the page
-  assert.deepEqual(sockets.at(-1).sent[0], { token: 'sekret' });
+test('a token in the fragment or in storage is not taken and not sent; close codes on the rejection, the page stays in view', async () => {
+  assert.equal(replaced, undefined); // the module leaves the address alone: v2.js takes token= out with the login keys
+  assert.equal(localStorage.relayToken, undefined); // and storage gains nothing
+  assert.equal(document.body.hidden, false); // the module shows the page
+  assert.deepEqual(sockets.at(-1).sent[0], { anon: MAIN });
+  localStorage.relayToken = 'sekret'; // one a browser holds from before
+  assert.deepEqual(player.hello(), { anon: MAIN });
   WS.refuse = 4429;
   await assert.rejects(player.connect('ws://x', () => {}), { code: 4429 });
-  assert.equal(localStorage.relayToken, 'sekret'); // busy is not a bad token
   WS.refuse = 4401;
   assert.equal(document.body.hidden, false); // busy does not blank the page
-  await assert.rejects(player.connect('ws://x', () => {}), { code: 4401, via: 'token' });
-  assert.equal(localStorage.relayToken, undefined);
-  assert.equal(document.body.hidden, false); // a refused token leaves the page in view
+  await assert.rejects(player.connect('ws://x', () => {}), { code: 4401, via: 'anon' });
+  assert.equal(localStorage.relayToken, 'sekret'); // untouched
+  assert.equal(document.body.hidden, false); // a refusal leaves the page in view
+  delete localStorage.relayToken;
 });
 
 test('reconnect: a lost relay mid-play comes back with backoff and the last prompts; not after STOP', async () => {
   assert.equal(player.RELAY, 'wss://vibepult-relay.fly.dev'); // not a local page
   WS.refuse = undefined;
-  localStorage.relayToken = 'sekret';
   const seen = [];
   await player.connect('ws://x', m => seen.push(m.status));
   player.send({ prompts: [{ text: 'f', weight: 1 }], config: { bpm: 150 }, control: 'play' });
@@ -121,7 +124,7 @@ test('reconnect: a lost relay mid-play comes back with backoff and the last prom
   mock.timers.tick(1000);
   await new Promise(r => setImmediate(r));
   assert.equal(sockets.length, n + 2);
-  assert.deepEqual(sockets.at(-1).sent, [{ token: 'sekret' }, { deck: 0, prompts: [{ text: 'f', weight: 1 }], config: { bpm: 150 }, control: 'play' }]);
+  assert.deepEqual(sockets.at(-1).sent, [{ anon: MAIN }, { deck: 0, prompts: [{ text: 'f', weight: 1 }], config: { bpm: 150 }, control: 'play' }]);
   assert.ok(player.isOpen());
   player.send({ control: 'stop' });
   sockets.at(-1).close(1006);
@@ -207,8 +210,9 @@ test('the deck bus feeds the chain, which ends in the ceiling, then the volume; 
   assert.equal(hold.gain.target, 1);
   assert.ok(Math.abs(dB(side.gain) + 20 * Math.log10(2) - rest) < 1e-9 && rest === 6); // today's chain at the middle
   assert.deepEqual(sockets.map(s => s.sent.length), sent);
-  location.hash = '#p=master:0,bpm:130'; localStorage.relayToken = 'sekret';
+  location.hash = '#p=master:0,bpm:130';
   const plain = await import('./player.js?plain');
+  plain.anonymous(MAIN);
   await plain.connect('ws://x', () => {});
   plain.send({ prompts: [{ text: 'j', weight: 1 }], control: 'play' });
   assert.equal(ctxs.at(-1).created.find(n => n.kind === 'splitter'), undefined); // no chain
@@ -217,8 +221,9 @@ test('the deck bus feeds the chain, which ends in the ceiling, then the volume; 
 });
 
 test('p=bass:N,space:N pins the two controls at load, like master:0', async () => {
-  location.hash = '#p=bass:100,space:0,bpm:130'; localStorage.relayToken = 'sekret';
+  location.hash = '#p=bass:100,space:0,bpm:130';
   const pinned = await import('./player.js?pinned');
+  pinned.anonymous(MAIN);
   await pinned.connect('ws://x', () => {});
   const shelf = ctxs.at(-1).created.find(n => n.kind === 'biquad' && n.type === 'lowshelf'), side = ctxs.at(-1).created.find(n => n.gain && n.to[0]?.[0]?.type === 'highpass');
   assert.equal(shelf.gain.target, MASTERING.travel.bass[1]);
@@ -227,8 +232,9 @@ test('p=bass:N,space:N pins the two controls at load, like master:0', async () =
 });
 
 test('a Bass or Space move before the first Play lands when the chain is made', async () => {
-  location.hash = '#bpm:130'; localStorage.relayToken = 'sekret';
+  location.hash = '#bpm:130';
   const early = await import('./player.js?early');
+  early.anonymous(MAIN);
   early.bass(75); early.space(50);
   await early.connect('ws://x', () => {});
   const shelf = ctxs.at(-1).created.find(n => n.kind === 'biquad' && n.type === 'lowshelf'), side = ctxs.at(-1).created.find(n => n.gain && n.to[0]?.[0]?.type === 'highpass');
@@ -236,17 +242,19 @@ test('a Bass or Space move before the first Play lands when the chain is made', 
   assert.ok(Math.abs(20 * Math.log10(side.gain.target / 0.5) - 6) < 1e-9); // the middle of the side's travel is today's +6
 });
 
-test('a page off localhost with no token and no login shows', async () => {
-  location.hash = ''; delete localStorage.relayToken; delete localStorage.relayLogin;
+test('a page off localhost with no login and no id shows; a token counts for nothing', async () => {
+  location.hash = ''; localStorage.relayToken = 'sekret'; delete localStorage.relayLogin;
   document.body.hidden = true; // <body hidden> in the html
-  const fresh = await import('./player.js?fresh'); // a second copy of the module, loaded without a token
+  const fresh = await import('./player.js?fresh'); // a second copy of the module, given no id
   assert.equal(document.body.hidden, false);
   assert.equal(fresh.hello(), null); // nothing to play on: the page asks for a login (v2.js)
+  delete localStorage.relayToken;
 });
 
 test('reconnect: a page that sent a board gets the last board replayed with play, and no prompts', async () => {
-  location.hash = ''; localStorage.relayToken = 'sekret'; WS.refuse = undefined;
+  location.hash = ''; WS.refuse = undefined;
   const fresh = await import('./player.js?board'), seen = [];
+  fresh.anonymous(MAIN);
   await fresh.connect('ws://x', m => seen.push(m.status));
   fresh.send({ s: 'a', board: { s: 'a', position: 40, track: 0 }, control: 'play' });
   const board = { s: 'b', position: 41, track: 1, p: 'seed:7' };
@@ -257,17 +265,17 @@ test('reconnect: a page that sent a board gets the last board replayed with play
   mock.timers.tick(1000);
   await new Promise(r => setImmediate(r));
   assert.equal(sockets.length, n + 1);
-  assert.deepEqual(sockets.at(-1).sent, [{ token: 'sekret' }, { deck: 0, board, control: 'play' }]);
+  assert.deepEqual(sockets.at(-1).sent, [{ anon: MAIN }, { deck: 0, board, control: 'play' }]);
 });
 
-// A login plays when the browser holds no token. The relay names its time left (`left`) and closes 4403 when it
+// A login plays. The relay names its time left (`left`) and closes 4403 when it
 // is used up, with the moment it is back as the reason. Each test loads its own copy of the module.
 const BACK = '2026-12-10T15:04:05+00:00';
 const tick = async ms => { mock.timers.tick(ms); for (let i = 0; i < 3; i++) await new Promise(r => setImmediate(r)); };
-const loggedIn = () => { location.hash = ''; delete localStorage.relayToken; localStorage.relayLogin = 'L1'; localStorage.relayName = 'ann'; WS.refuse = undefined; WS.reason = ''; };
+const loggedIn = () => { location.hash = ''; localStorage.relayLogin = 'L1'; localStorage.relayName = 'ann'; WS.refuse = undefined; WS.reason = ''; };
 const board = { s: 'a', position: 40, track: 0 };
 
-test('the first frame: the login with no token, the token with one; a reconnect sends the same first frame and the frames as before', async () => {
+test('the first frame: the login, with a token from before too; a reconnect sends the same first frame and the frames as before', async () => {
   loggedIn();
   const p = await import('./player.js?hello');
   await p.connect('ws://x', () => {});
@@ -282,9 +290,10 @@ test('the first frame: the login with no token, the token with one; a reconnect 
   p.send({ control: 'stop' });
   localStorage.relayToken = 'sekret';
   await p.connect('ws://x', () => {});
-  assert.deepEqual(sockets.at(-1).sent[0], { token: 'sekret' });
-  delete localStorage.relayToken; delete localStorage.relayLogin;
-  assert.equal(p.hello(), null); // off localhost with neither
+  assert.deepEqual(sockets.at(-1).sent[0], { login: 'L1' }); // a token is not sent
+  delete localStorage.relayLogin;
+  assert.equal(p.hello(), null); // off localhost with no login and no id: a token counts for nothing
+  delete localStorage.relayToken;
 });
 
 test('the time left reaches the page from a deck before its ack', async () => {
@@ -356,17 +365,15 @@ test('4403 at a second deck: no reset on the playing deck, which closes, and the
   assert.equal(sockets.length, n);
 });
 
-test('4401 on a login forgets the login and the name, not the token; on a token, the token only', async () => {
-  loggedIn();
+test('4401 on a login forgets the login and the name; a token from before stays in storage, untouched', async () => {
+  loggedIn(); localStorage.relayToken = 'sekret';
   const p = await import('./player.js?t401');
   WS.refuse = 4401;
   await assert.rejects(p.connect('ws://x', () => {}), { code: 4401, via: 'login' });
   assert.equal(localStorage.relayLogin, undefined);
   assert.equal(localStorage.relayName, undefined);
-  loggedIn(); localStorage.relayToken = 'sekret'; WS.refuse = 4401;
-  await assert.rejects(p.connect('ws://x', () => {}), { code: 4401, via: 'token' });
-  assert.equal(localStorage.relayToken, undefined);
-  assert.equal(localStorage.relayLogin, 'L1');
+  assert.equal(localStorage.relayToken, 'sekret');
+  delete localStorage.relayToken;
   WS.refuse = undefined;
 });
 
@@ -418,7 +425,7 @@ test('Log out while a socket opens on the login: Play, a second deck and a recon
   sockets.at(-1).close(1006); // the relay drops: a reconnect in 1 s
   delete localStorage.relayLogin; delete localStorage.relayName; // another tab logs out meanwhile
   await tick(1000);
-  assert.equal(sockets.length, n); // nothing to play on: no socket, not an empty token
+  assert.equal(sockets.length, n); // nothing to play on: no socket
   assert.deepEqual(seen.at(-1), { status: 'unauthorized', via: null });
   await tick(60_000);
   assert.equal(sockets.length, n);
@@ -452,20 +459,6 @@ test('a 4401 forgets the login it refused, not one another tab saved while the s
   assert.equal(localStorage.relayName, 'bob');
 });
 
-test('a token deck whose token is gone: a second deck finds nothing to play on, and the token deck takes the reset and plays on', async () => {
-  loggedIn(); delete localStorage.relayLogin; localStorage.relayToken = 'sekret';
-  const p = await import('./player.js?notoken'), seen = [];
-  await p.connect('ws://x', m => seen.push(m));
-  p.send({ s: 'a', board, control: 'play' });
-  const playing = sockets.at(-1), n = sockets.length;
-  delete localStorage.relayToken; // refused at an earlier second deck, or another tab
-  await p.cross({ s: 'b', board, control: 'play' });
-  assert.equal(sockets.length, n); // no socket
-  assert.equal(playing.sent.at(-1).control, 'reset');
-  assert.ok(p.isOpen());
-  assert.ok(!seen.some(m => m.status === 'unauthorized'));
-});
-
 test('a send after a 4403 hung up the deck goes nowhere and does not throw', async () => {
   loggedIn();
   const p = await import('./player.js?sendafter'), seen = [];
@@ -478,12 +471,12 @@ test('a send after a 4403 hung up the deck goes nowhere and does not throw', asy
   assert.equal(sockets.at(-1).sent.length, n);
 });
 
-// An anonymous listener: only a page that gives an id (v2.js) sends one, and only off localhost with no token
-// and no login. Each test loads its own copy of the module.
+// An anonymous listener: only a page that gives an id (v2.js) sends one, when the browser holds no login, on
+// localhost too. Each test loads its own copy of the module.
 const anonymous = () => { location.hash = ''; for (const k of ['relayToken', 'relayLogin', 'relayName', 'relayAnon']) delete localStorage[k]; WS.refuse = undefined; WS.reason = ''; };
 const ID = 'a'.repeat(32);
 
-test('the first frame with neither is the id, a reconnect and a second deck send the same, a token and a login still win; a page that gives no id (v1) has nothing to play on and makes none', async () => {
+test('the first frame with no login is the id, a reconnect and a second deck send the same, a login still wins, a token not; a page that gives no id (v1) has nothing to play on and makes none', async () => {
   anonymous();
   const p = await import('./player.js?anon');
   assert.equal(p.hello(), null); // v1 gives no id
@@ -503,7 +496,30 @@ test('the first frame with neither is the id, a reconnect and a second deck send
   localStorage.relayLogin = 'L1';
   assert.deepEqual(p.hello(), { login: 'L1' });
   localStorage.relayToken = 'sekret';
-  assert.deepEqual(p.hello(), { token: 'sekret' });
+  assert.deepEqual(p.hello(), { login: 'L1' });
+  delete localStorage.relayLogin;
+  assert.deepEqual(p.hello(), { anon: ID });
+  delete localStorage.relayToken;
+});
+
+test('on localhost: the id with an id and no login, {} with neither (v1), which the dev relay takes; the login with one; a token counts for nothing', async () => {
+  anonymous(); localStorage.relayToken = 'sekret';
+  location.hostname = 'localhost';
+  try {
+    const p = await import('./player.js?local');
+    assert.deepEqual(p.hello(), {});
+    await p.connect('ws://x', () => {});
+    assert.deepEqual(sockets.at(-1).sent[0], {});
+    WS.refuse = 4401;
+    await assert.rejects(p.connect('ws://x', () => {}), { code: 4401, via: 'dev' });
+    assert.equal(localStorage.relayToken, 'sekret');
+    WS.refuse = undefined;
+    p.anonymous(ID);
+    await p.connect('ws://x', () => {});
+    assert.deepEqual(sockets.at(-1).sent[0], { anon: ID });
+    localStorage.relayLogin = 'L1';
+    assert.deepEqual(p.hello(), { login: 'L1' });
+  } finally { location.hostname = 'pages.test'; anonymous(); }
 });
 
 test('4401 on the id: refused on "anon", the id kept, no reconnect; at a second deck the anonymous decks close', async () => {

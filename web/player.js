@@ -18,37 +18,30 @@ export const FADE = 5.0;
 const local = () => ["localhost", "127.0.0.1"].includes(location.hostname);
 export const RELAY = local() ? `ws://${location.hostname}:8765` : "wss://vibepult-relay.fly.dev";
 
-// A token in the URL fragment (#token=...) is saved and stripped, so the token never reaches a server. The rest of
-// the fragment does: a login sends it to the relay inside `back` (v2.js).
 const frag = new URLSearchParams(location.hash.slice(1));
-if (frag.has("token")) {
-  localStorage.relayToken = frag.get("token");
-  frag.delete("token");
-  history.replaceState(null, "", location.pathname + location.search + (frag.size ? "#" + frag.toString().replace(/%2B/g, "+") : ""));
-}
-// The page shows to everyone: a visitor without a token logs in with GitHub (v2.js). The body starts hidden
-// in the html, so nothing flashes while the modules load and nothing shows with JavaScript off.
+// The page shows to everyone: a visitor logs in with GitHub or Google, or plays without an account (v2.js). The
+// body starts hidden in the html, so nothing flashes while the modules load and nothing shows with JavaScript off.
 document.body.hidden = false;
 
-// The first frame of a socket: the token, else the login, which v2.js keeps, else on localhost an empty token,
-// which the dev relay takes, else the browser's anonymous id, which only v2.js gives. Null: nothing to play on.
+// The first frame of a socket: the login, which v2.js keeps, else the browser's anonymous id, which only v2.js
+// gives, on localhost too. A page with neither (v1) sends {} on localhost, which the dev relay takes; off
+// localhost it has nothing to play on (null). No token is read or sent: one a browser holds from before stays
+// in its storage, untouched.
 let anonId = null;
 export const anonymous = (id) => { anonId = id; };
 export function hello() {
-  if (localStorage.relayToken) return { token: localStorage.relayToken };
   if (localStorage.relayLogin) return { login: localStorage.relayLogin };
-  if (local()) return { token: "" };
-  return anonId ? { anon: anonId } : null;
+  if (anonId) return { anon: anonId };
+  return local() ? {} : null;
 }
-// A token or a login the relay refused (4401) is forgotten: the one in `first`, not another that the browser holds by
-// now (another tab logged in meanwhile).
+// A login the relay refused (4401) is forgotten: the one in `first`, not another that the browser holds by now
+// (another tab logged in meanwhile).
 function forget(first) {
-  if (first.token && localStorage.relayToken === first.token) delete localStorage.relayToken;
   if (first.login && localStorage.relayLogin === first.login) { delete localStorage.relayLogin; delete localStorage.relayName; }
 }
 // The mastering chain (mastering.js) sits between the decks and the volume. Always, since 2026-11-06: heard better on
 // three Party pairs offline and not worse live. `p=master:0` plays the plain path, one reload apart,
-// for an A/B by ear. Read once at load, like the token. Its two live controls, Bass and the width half of Space, are
+// for an A/B by ear. Read once at load. Its two live controls, Bass and the width half of Space, are
 // bass() and space() below, moved by the v2 board; `p=bass:100,space:0` pins them, board values 0 to 100, and
 // the pin wins over the strips.
 const PINS = Object.fromEntries((frag.get("p") || "").split(",").map((kv) => kv.split(":")));
@@ -82,12 +75,12 @@ export function connect(relay, status) {
 
 // Resolves on the relay's first frame (its ack to our hello), rejects with the close code (e.code) before that:
 // 4401 unauthorized, 4403 time used up (e.reason: when it is back), 4429 busy, 1006 no relay. `e.via` and `d.via`
-// say what the socket played on: "token", "login" or "anon".
+// say what the socket played on: "login", "anon" or "dev" ({} on localhost).
 // Two 4401s are the page's own, as the relay would say them: nothing to play on, which opens no socket (`via`
 // null); and a login that this browser forgot before the relay's ack (Log out, here or in another tab), which closes
 // that socket.
-// `was`: what the deck this one replaces played on (a reconnect, a second deck). A deck on a token or a login that the
-// browser no longer holds is not replaced by an anonymous one: nothing to play on, as before #169.
+// `was`: what the deck this one replaces played on (a reconnect, a second deck). A deck on a login that the browser no
+// longer holds is not replaced by an anonymous one: nothing to play on, as before #169.
 // The line: a socket whose pool is full gets `{wait: place}` before its ack, again at each new place, and then
 // `left` when the relay takes it. A wait is no ack: the open stays pending, the page sends nothing and hears the place
 // as a "wait" status. A waiting socket that drops with no refusal is dialled again with the same first frame, 1 s
@@ -105,8 +98,8 @@ export function leave() {
 
 function open(was = null, second = false) {
   const first = hello();
-  if (!first || (first.anon && was && was !== "anon")) return Promise.reject(Object.assign(new Error("no token, no login"), { code: 4401, via: null }));
-  const d = { ws: null, bus: null, nextStart: 0, live: false, prime: true, onfirst: null, via: first.login ? "login" : first.anon ? "anon" : "token", place: null, left: false };
+  if (!first || (first.anon && was && was !== "anon")) return Promise.reject(Object.assign(new Error("no login, no id"), { code: 4401, via: null }));
+  const d = { ws: null, bus: null, nextStart: 0, live: false, prime: true, onfirst: null, via: first.login ? "login" : first.anon ? "anon" : "dev", place: null, left: false };
   return new Promise((ok, fail) => {
     let acked = false, pause = 1000, retry = null;
     const refuse = (code, reason) => { if (waiting === d) waiting = null; fail(Object.assign(new Error("relay closed"), { code, reason, via: d.via })); };
@@ -186,7 +179,7 @@ export function logout() {
 
 // The relay went away mid-play (the Fly machine restarted, the network blinked): open a new deck after the backoff
 // and replay the last board (v2, #133), or prompts and config, with play. Audio already scheduled on the old deck
-// plays out meanwhile. Stops on STOP, on a token or cap refusal, on time used up, or when cross() opened a deck in
+// plays out meanwhile. Stops on STOP, on a 4401 or cap refusal, on time used up, or when cross() opened a deck in
 // the meantime.
 async function reconnect() {
   const was = deck;

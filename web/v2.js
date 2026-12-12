@@ -20,10 +20,11 @@
 // A stop is a crate of tracks: Reseed steps `track`, and the next caption of the stop's crate plays on the new
 // deck. The Change strip runs it: OFF, CLICK (its NEXT button only), or a new track every 5 down to 1 minute,
 // counted from Play and from each press; `p=reseed:<seconds>` pins the timer.
-// A visitor without a token logs in with GitHub or Google through the relay and plays on that login for a limited time:
+// A visitor logs in with GitHub or Google through the relay and plays on that login for a limited time:
 // the login control, the time left, and the lamp when the time is up.
-// A visitor with neither plays without an account: the first frame carries the browser's own random id, the
+// A visitor without a login plays without an account: the first frame carries the browser's own random id, the
 // relay gives a short time, and the output panel says before Play how long a listener gets, from the relay's /rules.
+// The page holds no token: `token=` leaves the address at load and is kept nowhere.
 import * as player from './player.js';
 import { MASTERING, at as travel } from './mastering.js';
 import { clockPosition, nearestStop, stopPosition, stopTweaks, builtin, tweakIds, restBoard, THEMES, FADERS, IDS, CHANGE, changeNotch, encodeState, decodeState, parseP, formatP } from './board.js';
@@ -35,10 +36,10 @@ const hash = () => new URLSearchParams(location.hash.slice(1));
 const writeHash = (k, v) => { const h = hash(); v === null ? h.delete(k) : h.set(k, v); history.replaceState(null, '', '#' + h.toString().replace(/%2B/g, '+')); };
 
 // The relay's login sends the browser back here with `login` and `name` added to the fragment, beside the mark
-// the page put there before it left (logIn). The page keeps them, as player.js keeps a token, only with the mark it
-// holds: a link with someone else's login and no mark logs nobody in. `login_error` says why there is no login. All
-// four leave the address, the rest of the fragment stays.
-const LOGIN_KEYS = ['login', 'name', 'mark', 'login_error'];
+// the page put there before it left (logIn). The page keeps them only with the mark it holds: a link with someone
+// else's login and no mark logs nobody in. `login_error` says why there is no login. All four leave the address, and
+// so does `token`, which a link from before may carry and nothing keeps; the rest of the fragment stays.
+const LOGIN_KEYS = ['login', 'name', 'mark', 'login_error', 'token'];
 const hex32 = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 // The anonymous id: made once, kept as a login is kept, sent only as a first frame (player.js).
 player.anonymous(localStorage.relayAnon ??= hex32());
@@ -340,7 +341,7 @@ function logIn(provider) {
   location.href = `${player.RELAY.replace(/^ws/, 'http')}/login/${provider}?back=${encodeURIComponent(back)}`;
 }
 
-// The decks that play on the login stop with it (player.js); a token's play on.
+// The decks that play on the login stop with it (player.js); a deck on the anonymous id plays on.
 function logOut() {
   player.logout();
   leftAt = null;
@@ -350,10 +351,9 @@ function logOut() {
 }
 
 // The relay's listening times, in one line of the output panel before Play: "Listening time is limited." until the
-// relay answers, and when it does not. The request carries nothing of the listener. A browser with a token: no line.
-// A line ends with the wait.
+// relay answers, and when it does not. The request carries nothing of the listener. A line ends with the wait.
 async function readRules() {
-  const line = $('rules'), text = t => { line.textContent = localStorage.relayToken || !t ? '' : `${t} When every stream is taken, you wait in line.`; line.hidden = !line.textContent; };
+  const line = $('rules'), text = t => { line.textContent = t ? `${t} When every stream is taken, you wait in line.` : ''; line.hidden = !line.textContent; };
   const fits = r => r === null || (Number.isFinite(r?.seconds) && Number.isFinite(r?.back));
   text('Listening time is limited.');
   try {
@@ -404,10 +404,9 @@ async function connected() {
   }
 }
 
-// A 4401: player.js forgot what the relay refused. A login: the control asks for a new one. None (`via` null): the
-// browser holds no token and no login any more, say from another tab.
+// A 4401: player.js forgot what the relay refused. A login: the control asks for a new one. Else (the anonymous id,
+// or `via` null: the deck's login is gone, say from another tab) the page asks for a login.
 function refused(via) {
-  if (via === 'token') return lamp('token rejected');
   drawLogin();
   lamp(via === 'login' ? 'logged out, log in again' : 'log in to play');
 }

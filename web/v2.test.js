@@ -102,7 +102,7 @@ async function page(hash, press = true) {
 async function settle() {
   for (let i = 0; i < 5; i++) { mock.timers.tick(1); await new Promise(r => setImmediate(r)); }
 }
-const up = ws => ws.sent.slice(1).filter(f => !f.stats); // after the token, without the 30 s audio health
+const up = ws => ws.sent.slice(1).filter(f => !f.stats); // after the first frame, without the 30 s audio health
 const stopButton = label => made.find(e => e.className === 'stop' && e.textContent === label);
 
 // The relay's answer to a board, as the relay writes it, with the board it answers: by
@@ -387,8 +387,8 @@ test('a filtered frame with text (dev mode) still shows the text and the reason'
   assert.equal(byId.lamp.textContent, 'playing, filtered: my words');
 });
 
-// Logins: the login control, the first frame, the time left and its end. Each test starts with no token, no
-// login and a relay that answers.
+// Logins: the login control, the first frame, the time left and its end. Each test starts with no login and a
+// relay that answers.
 const BACK = '2026-12-10T15:04:05+00:00';
 const hhmm = iso => { const t = new Date(iso); return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`; };
 const loginButton = () => made.find(e => e.className === 'switch');
@@ -403,13 +403,13 @@ function fresh(login = null) {
   navigated = null;
 }
 
-// An anonymous listener: off localhost with no token and no login.
+// An anonymous listener: off localhost with no login.
 async function offLocal(fn) {
   location.hostname = 'pages.test';
   try { await fn(); } finally { location.hostname = 'localhost'; }
 }
 
-test('off localhost with no token and no login: Play sends the browser\'s own id first, a reconnect, a second deck and a reload the same, in no other frame and no address', async () => {
+test('off localhost with no login: Play sends the browser\'s own id first, a reconnect, a second deck and a reload the same, in no other frame and no address', async () => {
   fresh();
   await offLocal(async () => {
     const [ws] = await page(`#s=${s}`);
@@ -437,13 +437,32 @@ test('off localhost with no token and no login: Play sends the browser\'s own id
     let [again] = await page(`#s=${s}`); // a reload: the id is kept, not made again
     assert.equal(localStorage.relayAnon, id);
     assert.deepEqual(again.sent[0], { anon: id });
-    localStorage.relayLogin = 'L1'; // a login, then a token, are sent as before, not the id
+    localStorage.relayLogin = 'L1'; // a login is sent as before, not the id
     [again] = await page(`#s=${s}`);
     assert.deepEqual(again.sent[0], { login: 'L1' });
-    localStorage.relayToken = 'tok';
-    [again] = await page(`#s=${s}`);
-    assert.deepEqual(again.sent[0], { token: 'tok' });
   });
+});
+
+test('off localhost a page with a token in storage and no login sends its id first and shows the rules line; #token=x leaves the address and storage gains nothing', async () => {
+  fresh();
+  rules = { anon: { seconds: 600, back: 3600 }, login: null };
+  await offLocal(async () => {
+    localStorage.relayToken = 'tok'; // one a browser holds from before
+    await page(`#s=${s}`, false);
+    await settle();
+    assert.equal(byId.rules.hidden, false);
+    assert.equal(byId.rules.textContent, 'Without a login you get 10 minutes, then a break of 60. When every stream is taken, you wait in line.');
+    byId.play.click(); await settle();
+    assert.deepEqual(sockets.at(-1).sent[0], { anon: localStorage.relayAnon });
+    assert.equal(localStorage.relayToken, 'tok'); // untouched
+    delete localStorage.relayToken;
+    const [ws] = await page(`#s=${s}&token=x&p=seed:7`);
+    assert.deepEqual(fragment(), [['s', s], ['p', 'seed:7']]); // it leaves as the login keys do, the rest stays
+    assert.equal(localStorage.relayToken, undefined);
+    assert.ok(!JSON.stringify([localStorage, sessionStorage]).includes('"x"'));
+    assert.deepEqual(ws.sent[0], { anon: localStorage.relayAnon });
+  });
+  rules = null;
 });
 
 test('a 4401 on the id says "log in to play", keeps the page in view and the id, and starts no reconnect', async () => {
@@ -535,7 +554,7 @@ test('a close with 4429 on the id says "relay busy, try later"', async () => {
   });
 });
 
-test('the rules line: both times in order, one, none, each ending with the wait; "Listening time is limited." until and without an answer; no line with a token; the request carries nothing of the listener', async () => {
+test('the rules line: both times in order, one, none, each ending with the wait; "Listening time is limited." until and without an answer; the same with a token; the request carries nothing of the listener', async () => {
   const WAIT = ' When every stream is taken, you wait in line.';
   const line = async () => { await settle(); return byId.rules.hidden ? null : byId.rules.textContent; };
   fresh('L1');
@@ -571,14 +590,20 @@ test('the rules line: both times in order, one, none, each ending with the wait;
   } finally { globalThis.fetch = slow; }
   localStorage.relayToken = 'tok';
   await page(`#s=${s}`, false);
-  assert.equal(await line(), null);
+  assert.equal(await line(), 'Without a login you get 10 minutes, then a break of 60.' + WAIT);
+  delete localStorage.relayToken;
   rules = null;
 });
 
-test('with neither on localhost, Play sends the empty token the dev relay takes, as before', async () => {
+test('on localhost with no login, Play sends the browser\'s id, a token from before or not', async () => {
   fresh();
-  const [ws] = await page(`#s=${s}`);
-  assert.deepEqual(ws.sent[0], { token: '' });
+  let [ws] = await page(`#s=${s}`);
+  assert.match(localStorage.relayAnon, /^[0-9a-f]{32}$/);
+  assert.deepEqual(ws.sent[0], { anon: localStorage.relayAnon });
+  localStorage.relayToken = 'tok';
+  [ws] = await page(`#s=${s}`);
+  assert.deepEqual(ws.sent[0], { anon: localStorage.relayAnon });
+  delete localStorage.relayToken;
 });
 
 test('a load with login, name and the page\'s own mark keeps them, the rest of the fragment stays, the control shows the name; a login without the mark is not kept', async () => {
@@ -603,7 +628,7 @@ test('a load with login, name and the page\'s own mark keeps them, the rest of t
   }
 });
 
-test('the first frame is the login with a login and no token, the token with one; the login leaves in no other frame and in no address', async () => {
+test('the first frame is the login, with a token from before too; the login leaves in no other frame and in no address', async () => {
   fresh('L1');
   let [ws] = await page(`#s=${s}`);
   assert.deepEqual(ws.sent[0], { login: 'L1' });
@@ -615,7 +640,8 @@ test('the first frame is the login with a login and no token, the token with one
   assert.ok(!location.hash.includes('L1'));
   localStorage.relayToken = 'tok';
   [ws] = await page(`#s=${s}`);
-  assert.deepEqual(ws.sent[0], { token: 'tok' });
+  assert.deepEqual(ws.sent[0], { login: 'L1' });
+  delete localStorage.relayToken;
 });
 
 test('Log in with GitHub keeps a mark for this tab and sends the browser to the relay\'s login with this address, fragment and mark included', async () => {
@@ -715,7 +741,7 @@ test('a close with 4403 at Play, mid-play and at a second deck stops the music, 
   assert.equal(sockets.length, n);
 });
 
-test('a 4401 on a login forgets it and the control asks for a new one; on a token it says "token rejected" and the page stays in view', async () => {
+test('a 4401 on a login forgets it and the control asks for a new one; with a token from before it says "log in to play", never "token rejected", and the page stays in view', async () => {
   fresh('L1');
   WS.refuse = 4401;
   await page(`#s=${s}`);
@@ -727,10 +753,11 @@ test('a 4401 on a login forgets it and the control asks for a new one; on a toke
   localStorage.relayToken = 'tok';
   WS.refuse = 4401;
   await page(`#s=${s}`);
-  assert.equal(byId.lamp.textContent, 'token rejected');
-  assert.equal(localStorage.relayToken, undefined);
+  assert.equal(byId.lamp.textContent, 'log in to play'); // the id was refused
+  assert.equal(localStorage.relayToken, 'tok'); // untouched
   assert.equal(document.body.hidden, false);
   WS.refuse = null;
+  delete localStorage.relayToken;
 });
 
 test('Log out sends {"logout"} as the first frame of a new socket, closes the deck on the login and forgets it, also with no relay', async () => {
@@ -790,13 +817,13 @@ test('Log out while Play waits on the relay: no play goes up, the lamp asks to l
   assert.equal(loginButton().textContent, 'Log in with GitHub');
 });
 
-test('a reconnect with no token and no login left (another tab logged out) says "log in to play"', async () => {
+test('a reconnect with no login left (another tab logged out) says "log in to play"', async () => {
   fresh('L1');
   const [ws] = await page(`#s=${s}`);
   screen(ws); ws.text({ deck: 0, chunk: {} });
   await settle();
   const n = sockets.length;
-  location.hostname = 'pages.test'; // off localhost, where no empty token goes up
+  location.hostname = 'pages.test'; // off localhost; on localhost the same
   try {
     ws.close(1006); // the relay drops: a reconnect in 1 s
     delete localStorage.relayLogin; delete localStorage.relayName;
