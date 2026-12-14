@@ -393,10 +393,11 @@ const BACK = '2026-12-10T15:04:05+00:00';
 const hhmm = iso => { const t = new Date(iso); return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`; };
 const loginButton = () => made.find(e => e.className === 'switch');
 const googleButton = () => made.find(e => e.className === 'switch' && e.textContent === 'Log in with Google');
+const removeButton = () => made.find(e => e.className === 'switch' && e.textContent === 'Delete account');
 const loginText = cls => made.find(e => e.className === cls).textContent;
 const fragment = () => [...new URLSearchParams(location.hash.slice(1))];
 function fresh(login = null) {
-  for (const k of ['relayToken', 'relayLogin', 'relayName', 'relayAnon']) delete localStorage[k];
+  for (const k of ['relayToken', 'relayLogin', 'relayName', 'relayAnon', 'relayDeleteLeft']) delete localStorage[k];
   delete sessionStorage.loginMark;
   if (login) Object.assign(localStorage, { relayLogin: login, relayName: 'ann' });
   Object.assign(WS, { greet: ACK, refuse: null, reason: '', down: false });
@@ -657,20 +658,23 @@ test('Log in with GitHub keeps a mark for this tab and sends the browser to the 
   assert.deepEqual([...new URLSearchParams(back.hash.slice(1))], [['s', s], ['p', 'seed:7'], ['mark', sessionStorage.loginMark]]);
 });
 
-test('with no login the control shows Log in with GitHub and Log in with Google; with a login it shows the name and Log out only, and both again after it', async () => {
+test('with no login the control shows Log in with GitHub and Log in with Google; with a login it shows the name, Log out and Delete account, and both log-ins again after it', async () => {
   fresh();
   await page(`#s=${s}`, false);
   assert.equal(loginButton().textContent, 'Log in with GitHub');
   assert.equal(googleButton().hidden, false);
-  assert.equal(made.filter(e => e.className === 'switch').length, 2);
+  assert.equal(removeButton().hidden, true);
+  assert.equal(made.filter(e => e.className === 'switch').length, 3);
   fresh('L1');
   await page(`#s=${s}`, false);
   assert.equal(loginText('login__name'), 'ann');
   assert.equal(loginButton().textContent, 'Log out');
+  assert.equal(removeButton().hidden, false);
   assert.equal(googleButton().hidden, true);
   loginButton().click();
   await settle();
   assert.equal(loginButton().textContent, 'Log in with GitHub');
+  assert.equal(removeButton().hidden, true);
   assert.equal(googleButton().hidden, false);
 });
 
@@ -939,4 +943,174 @@ test('Log out while in line: no play goes up, the lamp asks to log in again, not
   const n = sockets.length;
   mock.timers.tick(60_000); await settle();
   assert.equal(sockets.length, n);
+});
+
+// Delete account: one confirm, the decks on the login stop, a new socket asks the relay, and the login stays until it
+// answers (1000 "deleted" or 4401 forget it, any other close keeps it).
+const ASK = 'Delete your account and its session log? This cannot be undone.';
+let answer = true; const asks = [];
+globalThis.confirm = text => { asks.push(text); return answer; };
+const confirmed = (yes = true) => { answer = yes; asks.length = 0; };
+
+test('Delete account shows only while the browser holds a login: not without one, not with a token from before', async () => {
+  fresh();
+  await page(`#s=${s}`, false);
+  assert.equal(removeButton().hidden, true);
+  localStorage.relayToken = 'tok';
+  await page(`#s=${s}`, false);
+  assert.equal(removeButton().hidden, true);
+  localStorage.relayLogin = 'L1'; localStorage.relayName = 'ann'; // a login appears (another tab): the next redraw shows it
+  mock.timers.tick(500); await settle();
+  assert.equal(removeButton().hidden, false);
+  delete localStorage.relayToken;
+});
+
+test('a declined confirm sends nothing and changes nothing', async () => {
+  fresh('L1');
+  const [ws] = await page(`#s=${s}`);
+  screen(ws); ws.text({ deck: 0, chunk: {} }); await settle();
+  const n = sockets.length, sent = ws.sent.length, said = byId.lamp.textContent;
+  confirmed(false);
+  removeButton().click(); await settle();
+  assert.deepEqual(asks, [ASK]);
+  assert.equal(sockets.length, n);
+  assert.equal(ws.readyState, 1);
+  assert.equal(ws.sent.length, sent);
+  assert.equal(localStorage.relayLogin, 'L1');
+  assert.equal(localStorage.relayName, 'ann');
+  assert.equal(byId.lamp.textContent, said);
+  assert.equal(removeButton().hidden, false);
+  confirmed();
+});
+
+test('a confirmed delete closes the deck on the login, sends {"delete"} as the only frame of a new socket and keeps the login until the answer; a second press and Play open nothing; "deleted" forgets the login and the name', async () => {
+  fresh('L1');
+  const [ws] = await page(`#s=${s}`);
+  screen(ws); ws.text({ deck: 0, chunk: {} }); await settle();
+  const anon = localStorage.relayAnon, n = sockets.length;
+  const crossed = ws.onclose; ws.close = () => { ws.readyState = 3; }; // a browser's close: the event comes later, with the relay's code
+  confirmed();
+  removeButton().click(); await settle();
+  assert.deepEqual(asks, [ASK]);
+  assert.equal(ws.readyState, 3);
+  assert.equal(sockets.length, n + 1);
+  const del = sockets.at(-1);
+  assert.deepEqual(del.sent, [{ delete: 'L1' }]);
+  assert.equal(byId.lamp.textContent, 'deleting the account');
+  crossed({ code: 4401, reason: 'bad login' }); // the relay closed the deck's socket for the deletion as the page did
+  assert.equal(localStorage.relayLogin, 'L1');
+  assert.equal(loginText('login__name'), 'ann');
+  removeButton().click(); byId.play.click(); await settle();
+  assert.equal(asks.length, 1);
+  assert.equal(sockets.length, n + 1);
+  assert.equal(byId.lamp.textContent, 'deleting the account');
+  mock.timers.tick(60_000); await settle();
+  assert.equal(sockets.length, n + 1); // the closed deck does not reconnect
+  assert.ok(!JSON.stringify(ws.sent.slice(1)).includes('L1'));
+  assert.ok(!location.hash.includes('L1'));
+  assert.equal(navigated, null);
+  del.close(1000, 'deleted'); await settle();
+  assert.equal(localStorage.relayLogin, undefined);
+  assert.equal(localStorage.relayName, undefined);
+  assert.equal(localStorage.relayAnon, anon); // the id for listening without a login stays
+  assert.equal(byId.lamp.textContent, 'account deleted');
+  assert.equal(loginText('login__name'), '');
+  assert.equal(loginButton().textContent, 'Log in with GitHub');
+  assert.equal(googleButton().hidden, false);
+  assert.equal(removeButton().hidden, true);
+});
+
+test('a confirmed delete leaves a deck on the anonymous id playing', async () => {
+  fresh();
+  await offLocal(async () => {
+    const [ws] = await page(`#s=${s}`);
+    assert.deepEqual(ws.sent[0], { anon: localStorage.relayAnon });
+    screen(ws); ws.text({ deck: 0, chunk: {} }); await settle();
+    Object.assign(localStorage, { relayLogin: 'L1', relayName: 'ann' }); // another tab logged in
+    mock.timers.tick(500); await settle();
+    removeButton().click(); await settle();
+    assert.deepEqual(sockets.at(-1).sent, [{ delete: 'L1' }]);
+    assert.equal(ws.readyState, 1);
+    sockets.at(-1).close(1000, 'deleted'); await settle();
+    assert.equal(ws.readyState, 1);
+    assert.equal(localStorage.relayLogin, undefined);
+    assert.equal(byId.lamp.textContent, 'account deleted');
+    const sent = up(ws).length;
+    stopButton('Lunch').click(); await settle();
+    assert.equal(up(ws).length, sent + 1); // still steered
+  });
+});
+
+test('a confirmed delete ends a wait in line on the login and a Play the relay has not answered: nothing more goes up, nothing dials again', async () => {
+  for (const greet of [WAIT, []]) {
+    fresh('L1');
+    WS.greet = greet;
+    const [ws] = await page(`#s=${s}`);
+    WS.greet = ACK;
+    removeButton().click(); await settle();
+    assert.equal(ws.readyState, 3);
+    assert.deepEqual(ws.sent, [{ login: 'L1' }]);
+    assert.equal(byId.lamp.textContent, 'deleting the account');
+    const n = sockets.length;
+    mock.timers.tick(60_000); await settle();
+    assert.equal(sockets.length, n);
+    assert.equal(localStorage.relayLogin, 'L1');
+    sockets.at(-1).close(1000, 'deleted'); await settle();
+    assert.equal(byId.lamp.textContent, 'account deleted');
+  }
+});
+
+test('the relay\'s answer: 1011, any other close and no relay keep the login and say "not deleted, try again", and a press tries again; 4401 forgets it and says "logged out, log in again"', async () => {
+  for (const [close, kept] of [[[1011, 'token store unreachable'], true], [[1000, ''], true], [[1006, ''], true], [null, true], [[4401, 'bad login'], false]]) {
+    fresh('L1');
+    await page(`#s=${s}`, false);
+    WS.down = close === null; // a socket that never opens
+    removeButton().click(); await settle();
+    WS.down = false;
+    if (close) sockets.at(-1).close(...close);
+    await settle();
+    const name = JSON.stringify(close);
+    assert.equal(localStorage.relayLogin, kept ? 'L1' : undefined, name);
+    assert.equal(localStorage.relayName, kept ? 'ann' : undefined, name);
+    assert.equal(byId.lamp.textContent, kept ? 'not deleted, try again' : 'logged out, log in again', name);
+    assert.equal(loginText('login__name'), kept ? 'ann' : '', name);
+    assert.equal(removeButton().hidden, !kept, name);
+    if (!kept) continue;
+    const n = sockets.length;
+    removeButton().click(); await settle();
+    assert.equal(sockets.length, n + 1, name);
+    assert.deepEqual(sockets.at(-1).sent, [{ delete: 'L1' }], name);
+    sockets.at(-1).close(1000, 'deleted'); await settle();
+  }
+});
+
+test('a deletion cut short (1011), then a 4401 on the login at Play: no confirm, the delete goes again, and the login stays until "deleted"', async () => {
+  fresh('L1');
+  await page(`#s=${s}`, false);
+  removeButton().click(); await settle();
+  sockets.at(-1).close(1011, 'token store unreachable'); await settle();
+  assert.equal(byId.lamp.textContent, 'not deleted, try again');
+  confirmed();
+  WS.greet = [];
+  byId.play.click(); await settle();
+  const ws = sockets.at(-1), n = sockets.length;
+  assert.deepEqual(ws.sent, [{ login: 'L1' }]);
+  ws.close(4401, 'bad login'); await settle(); // the account doc went before the store failed: its logins are still there
+  assert.equal(sockets.length, n + 1);
+  assert.deepEqual(sockets.at(-1).sent, [{ delete: 'L1' }]);
+  assert.deepEqual(asks, []);
+  assert.equal(localStorage.relayLogin, 'L1');
+  assert.equal(byId.lamp.textContent, 'deleting the account');
+  sockets.at(-1).close(1000, 'deleted'); await settle();
+  assert.equal(localStorage.relayLogin, undefined);
+  assert.equal(localStorage.relayDeleteLeft, undefined);
+  assert.equal(byId.lamp.textContent, 'account deleted');
+  assert.equal(removeButton().hidden, true);
+});
+
+test('the privacy page says how deletion works now, and when it changed', () => {
+  const html = readFileSync(new URL('./privacy.html', import.meta.url), 'utf8');
+  const text = html.split('<h2>How long, and how to have it deleted</h2>')[1].split('</p>')[0].replace(/<[^>]+>/g, '').trim();
+  assert.equal(text, 'The data is kept as long as the service runs. With a login, press Delete account on the page: your account, your logins and your session log are deleted at once. If the owner blocked the account, its id and the block are kept. The relay\'s own log lines, which name your account and when you connected, stay at Fly.io for about a week. vibepult stays in the list of apps you allowed at GitHub or Google until you remove it there. For anything else, write to vibepult@gmail.com. It is deleted within 30 days.');
+  assert.match(html, /Last changed: 2026-12-14\./);
 });

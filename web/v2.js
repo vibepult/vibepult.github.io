@@ -311,15 +311,18 @@ function buildDay() {
 }
 
 // The login control, in the brand row: "Log in with GitHub" and "Log in with Google", or the name, the time left while
-// a socket is open, and "Log out". Built once and redrawn as text, so a keyboard keeps its place on the button.
+// a socket is open, "Log out" and "Delete account". Built once and redrawn as text, so a keyboard keeps its place on
+// the button.
 function buildLogin() {
   const name = el('span', { class: 'login__name' }), left = el('span', { class: 'login__left' });
   const button = el('button', { class: 'switch', type: 'button' });
+  const remove = el('button', { class: 'switch', type: 'button', text: 'Delete account' });
   const google = el('button', { class: 'switch', type: 'button', text: 'Log in with Google' });
   button.addEventListener('click', () => localStorage.relayLogin ? logOut() : logIn('github'));
+  remove.addEventListener('click', () => deleteAccount());
   google.addEventListener('click', () => logIn('google'));
-  $('login').append(name, left, button, google);
-  return { name, left, button, google };
+  $('login').append(name, left, button, remove, google);
+  return { name, left, button, remove, google };
 }
 
 function drawLogin() {
@@ -327,6 +330,7 @@ function drawLogin() {
   login.name.textContent = on ? localStorage.relayName ?? '' : '';
   login.left.textContent = leftAt !== null && player.isOpen() ? `${Math.max(0, Math.ceil((leftAt - Date.now()) / 60_000))} min left` : '';
   login.button.textContent = on ? 'Log out' : 'Log in with GitHub';
+  login.remove.hidden = !on;
   login.google.hidden = on;
 }
 
@@ -348,6 +352,21 @@ function logOut() {
   if (!player.isOpen()) playing = false;
   drawLogin();
   lamp('logged out');
+}
+
+// Delete account: one confirm, then what plays on the login stops, as at Log out, and the relay deletes the
+// account. The page forgets the login only when the relay says it is deleted or gone (player.js). `confirmed`: asked
+// before, for a deletion that was cut short (refused below).
+async function deleteAccount(confirmed = false) {
+  if (player.isDeleting() || !confirmed && !confirm('Delete your account and its session log? This cannot be undone.')) return;
+  const done = player.deleteAccount();
+  if (!done) return drawLogin(); // the login went meanwhile (another tab logged out)
+  leftAt = null;
+  if (!player.isOpen()) playing = false;
+  lamp('deleting the account');
+  const said = await done;
+  drawLogin();
+  lamp(said === 'deleted' ? 'account deleted' : said === 'gone' ? 'logged out, log in again' : 'not deleted, try again');
 }
 
 // The relay's listening times, in one line of the output panel before Play: "Listening time is limited." until the
@@ -391,6 +410,7 @@ function showTweaks(i) {
 
 // The relay socket, opened on the first click: true once open, false after the lamp has said why not.
 async function connected() {
+  if (player.isDeleting()) { lamp('deleting the account'); return false; } // no new socket on a login the relay deletes
   if (player.waits()) { lamp(player.place() === null ? 'reconnecting' : inLine(player.place())); return false; } // in line: no second socket; null while it redials
   if (player.isConnecting()) { lamp('still connecting, hold on'); return false; } // a second click while the relay cold-starts
   if (player.isOpen()) return true;
@@ -405,8 +425,10 @@ async function connected() {
 }
 
 // A 4401: player.js forgot what the relay refused. A login: the control asks for a new one. Else (the anonymous id,
-// or `via` null: the deck's login is gone, say from another tab) the page asks for a login.
+// or `via` null: the deck's login is gone, say from another tab) the page asks for a login. A login whose deletion
+// was cut short is kept (player.js): the delete goes again, as the listener confirmed it.
 function refused(via) {
+  if (via === 'login' && player.deleteLeft()) return deleteAccount(true);
   drawLogin();
   lamp(via === 'login' ? 'logged out, log in again' : 'log in to play');
 }

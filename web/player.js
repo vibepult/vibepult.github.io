@@ -35,9 +35,9 @@ export function hello() {
   return local() ? {} : null;
 }
 // A login the relay refused (4401) is forgotten: the one in `first`, not another that the browser holds by now
-// (another tab logged in meanwhile).
+// (another tab logged in meanwhile). Its mark of a deletion cut short goes with it (deleteAccount).
 function forget(first) {
-  if (first.login && localStorage.relayLogin === first.login) { delete localStorage.relayLogin; delete localStorage.relayName; }
+  if (first.login && localStorage.relayLogin === first.login) { delete localStorage.relayLogin; delete localStorage.relayName; delete localStorage.relayDeleteLeft; }
 }
 // The mastering chain (mastering.js) sits between the decks and the volume. Always, since 2026-11-06: heard better on
 // three Party pairs offline and not worse live. `p=master:0` plays the plain path, one reload apart,
@@ -87,6 +87,7 @@ export function connect(relay, status) {
 // doubling to 30, until it is taken or leave() (Stop) ends the wait, which rejects with code "stopped". A second deck
 // (`second`) does not wait: it closes and rejects with code "wait", so cross() lands its move as a reset.
 let waiting = null; // the deck whose socket waits in line
+const dials = new Set(); // the decks whose socket the relay has not acked yet, in line or not
 export const waits = () => waiting !== null;
 export const place = () => waiting?.place ?? null; // null while the waiting socket redials: no place is known then
 export function leave() {
@@ -102,7 +103,7 @@ function open(was = null, second = false) {
   const d = { ws: null, bus: null, nextStart: 0, live: false, prime: true, onfirst: null, via: first.login ? "login" : first.anon ? "anon" : "dev", place: null, left: false };
   return new Promise((ok, fail) => {
     let acked = false, pause = 1000, retry = null;
-    const refuse = (code, reason) => { if (waiting === d) waiting = null; fail(Object.assign(new Error("relay closed"), { code, reason, via: d.via })); };
+    const refuse = (code, reason) => { dials.delete(d); if (waiting === d) waiting = null; fail(Object.assign(new Error("relay closed"), { code, reason, via: d.via })); };
     d.leave = (code = "stopped") => { d.left = true; clearTimeout(retry); refuse(code); if (d.ws.readyState !== WebSocket.CLOSED) d.ws.close(); };
     const dial = () => {
       d.ws = new WebSocket(url);
@@ -119,7 +120,7 @@ function open(was = null, second = false) {
           d.place = m.wait; waiting = d;
           return onstatus({ status: "wait", place: m.wait });
         }
-        if (!acked) { acked = true; if (waiting === d) waiting = null; ok(d); }
+        if (!acked) { acked = true; dials.delete(d); if (waiting === d) waiting = null; ok(d); }
         if (m.status === "reconnecting") d.prime = true;  // the gap that follows is expected, not counted
         if (d === deck || "left" in m) onstatus(m);  // a fading deck's status is nobody's business; the time left is the listener's, whichever deck says it
       };
@@ -127,7 +128,7 @@ function open(was = null, second = false) {
       d.ws.onclose = (ev) => onclose(ev);
     };
     const onclose = (ev) => {
-      if (ev.code === 4401) forget(first);
+      if (ev.code === 4401 && !deleting && localStorage.relayDeleteLeft !== first.login) forget(first); // while a deletion runs, or after one was cut short, its answer decides (deleteAccount)
       if (!acked && d.left) return refuse("stopped");
       if (!acked && waiting === d && ![4401, 4403, 4429].includes(ev.code)) {
         d.place = null;
@@ -144,6 +145,7 @@ function open(was = null, second = false) {
       onstatus({ status: "reconnecting", reason: "relay closed" });
       reconnect();
     };
+    dials.add(d);
     dial();
   });
 }
@@ -175,6 +177,33 @@ export function logout() {
   if (!login) return;
   const ws = new WebSocket(RELAY);
   ws.onopen = () => ws.send(JSON.stringify({ logout: login }));
+}
+
+// Delete account: what plays on the login stops as at Log out, an open or a wait on it ends, and a new socket's
+// only frame asks the relay to delete the account. The login stays until the relay answers: 1000 "deleted", or 4401
+// (it is gone already), forgets it; any other close, a socket that never opens included, keeps it. Resolves with
+// "deleted", "gone" or "failed". One at a time: a call while one runs opens nothing and gets the same answer.
+// A failed one may have deleted part of it (the account doc, not yet its logins), so its login is marked: a
+// 4401 on it then keeps it, and the page sends the delete again (deleteLeft(), v2.js), which the relay finishes.
+let deleting = null;
+export const isDeleting = () => deleting !== null;
+export const deleteLeft = () => !!localStorage.relayLogin && localStorage.relayDeleteLeft === localStorage.relayLogin;
+export function deleteAccount() {
+  const login = localStorage.relayLogin;
+  if (deleting || !login) return deleting;
+  hangUpVia("login");
+  for (const d of dials) if (d.via === "login") d.leave();
+  return deleting = new Promise((done) => {
+    const ws = new WebSocket(RELAY);
+    ws.onopen = () => ws.send(JSON.stringify({ delete: login }));
+    ws.onclose = ({ code, reason }) => {
+      deleting = null;
+      const said = code === 1000 && reason === "deleted" ? "deleted" : code === 4401 ? "gone" : "failed";
+      if (said !== "failed") forget({ login });
+      else if (localStorage.relayLogin === login) localStorage.relayDeleteLeft = login;
+      done(said);
+    };
+  });
 }
 
 // The relay went away mid-play (the Fly machine restarted, the network blinked): open a new deck after the backoff
