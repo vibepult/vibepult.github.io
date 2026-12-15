@@ -19,6 +19,7 @@ function fake(props = {}) {
       if (k === 'length') return 0;
       if (k === 'addEventListener') return (type, fn) => { (on[type] ??= []).push(fn); };
       if (k === 'click') return () => (on.click ?? []).forEach(fn => fn({ preventDefault() {} }));
+      if (k === 'fire') return (type, e = {}) => (on[type] ?? []).forEach(fn => fn({ preventDefault() {}, ...e })); // any other event, as the browser sends it
       return props[k] = fake();
     },
     set(t, k, v) { props[k] = v; return true; },
@@ -45,6 +46,7 @@ globalThis.location = { hostname: 'localhost', protocol: 'http:', pathname: '/v2
   get href() { return `http://${this.hostname}:8000${this.pathname}${this.search}${this.hash}`; }, set href(url) { navigated = url; } };
 
 const sockets = [];
+let book = [], crates = null; const dayAsks = []; // the relay's saved days of this listener (null: it knows no such login), its GET /crates answer, and each days frame
 const ACK = [{ deck: 0, status: 'connecting' }];
 class WS {
   static OPEN = 1;
@@ -56,8 +58,18 @@ class WS {
     queueMicrotask(() => {
       if (WS.down) return this.close(1006);
       this.onopen?.();
-      queueMicrotask(() => WS.refuse ? this.close(WS.refuse, WS.reason) : this.say(WS.greet));
+      queueMicrotask(() => WS.refuse ? this.close(WS.refuse, WS.reason) : 'days' in (this.sent[0] ?? {}) ? this.days(this.sent[0]) : this.say(WS.greet));
     });
+  }
+  // A socket whose first frame asks for the saved days: the relay's one answer from `book`, then its close.
+  days(m) {
+    dayAsks.push(m);
+    if (book === null) return this.close(4401, 'bad login');
+    let saved;
+    if (m.save) { saved = m.save.id ?? `day-${book.length + 1}`; book = [...book.filter(d => d.id !== saved), { ...m.save, id: saved }]; }
+    if (m.remove) book = book.filter(d => d.id !== m.remove);
+    this.text({ days: book, ...(saved && { saved }) });
+    this.close(1000, 'days');
   }
   say([m, ...more]) { if (m) { this.text(m); queueMicrotask(() => this.say(more)); } } // one frame a turn, as a browser hands them over
   send(s) { this.sent.push(JSON.parse(s)); }
@@ -73,13 +85,12 @@ globalThis.AudioContext = class {
   createBiquadFilter = () => ({ ...node(), frequency: {}, Q: {}, gain: { setTargetAtTime() {} } });
   createDynamicsCompressor = () => ({ ...node(), threshold: {}, knee: {}, ratio: {}, attack: {}, release: {} });
 };
-let days = {}; // GET /days/<id>
 let rules = null; const asked = []; // GET /rules: the relay's answer (null: none), and each request with its options
 globalThis.fetch = async (url, opts) => {
   if (url.endsWith('/rules')) { asked.push([url, opts]); return rules ? { ok: true, json: async () => rules } : { ok: false, status: 503 }; }
-  const id = decodeURIComponent(url.split('/days/')[1] ?? '');
+  if (url.endsWith('/crates')) { asked.push([url, opts]); return crates ? { ok: true, json: async () => ({ crates }) } : { ok: false, status: 503 }; }
   if (url.endsWith('bands.json')) return { ok: true, status: 200, json: async () => ({ bands: [] }) };
-  return days[id] ? { ok: true, json: async () => days[id] } : { ok: false, status: 404 };
+  return { ok: false, status: 404 };
 };
 mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
 
@@ -88,12 +99,16 @@ let copy = 0;
 // copies, so the page before is stopped and its sockets closed first: it sends nothing more.
 async function page(hash, press = true) {
   if (byId.stop) { byId.stop.click(); sockets.forEach(ws => ws.close()); await settle(); }
+  const now = Date.now(); // the page before keeps its timers (its clock, a DEMO) and would send through the shared player: drop them, keep the time
+  mock.timers.reset();
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now });
   location.hash = hash;
   for (const k of Object.keys(byId)) delete byId[k];
   made.length = 0;
   const from = sockets.length;
   await import(`./v2.js?${++copy}`);
   await settle();
+  sockets.splice(from); // the load's own socket asked for the saved days: no deck
   if (!press) return [];
   byId.play.click();
   await settle();
@@ -353,10 +368,11 @@ test('the page loads neither compose.js nor steer.js, through every import', () 
   assert.ok(!seen.has('compose.js') && !seen.has('steer.js'), [...seen].join(' '));
 });
 
-test('a typed day (d= in the link) is off: the page sends a board for the built-in day and the lamp says so', async () => {
-  days.mine = { status: 'ready', spec: {} };
+test('the typed days are gone: a d= in the link is not read, the page sends a board for the built-in day', async () => {
+  await page(`#s=${s}`, false);
+  const plain = String(byId.lamp.textContent);
   await page(`#d=mine&s=${s}`, false);
-  assert.equal(byId.lamp.textContent, 'typed days are off: the built-in day plays');
+  assert.equal(String(byId.lamp.textContent), plain); // the lamp of the same link without d=: it says nothing of it
   byId.play.click();
   await settle();
   const [frame] = up(sockets.at(-1));
@@ -1111,6 +1127,182 @@ test('a deletion cut short (1011), then a 4401 on the login at Play: no confirm,
 test('the privacy page says how deletion works now, and when it changed', () => {
   const html = readFileSync(new URL('./privacy.html', import.meta.url), 'utf8');
   const text = html.split('<h2>How long, and how to have it deleted</h2>')[1].split('</p>')[0].replace(/<[^>]+>/g, '').trim();
-  assert.equal(text, 'The data is kept as long as the service runs. With a login, press Delete account on the page: your account, your logins and your session log are deleted at once. If the owner blocked the account, its id and the block are kept. The relay\'s own log lines, which name your account and when you connected, stay at Fly.io for about a week. vibepult stays in the list of apps you allowed at GitHub or Google until you remove it there. For anything else, write to vibepult@gmail.com. It is deleted within 30 days.');
+  assert.equal(text, 'The data is kept as long as the service runs. With a login, press Delete account on the page: your account, your logins, your saved days and your session log are deleted at once. If the owner blocked the account, its id and the block are kept. The relay\'s own log lines, which name your account and when you connected, stay at Fly.io for about a week. vibepult stays in the list of apps you allowed at GitHub or Google until you remove it there. For anything else, write to vibepult@gmail.com. It is deleted within 30 days.');
   assert.match(html, /Last changed: 2026-12-14\./);
+  assert.match(html, /It keeps the days you compose and save: the name you give each one, and its pieces\./); // #128
+});
+
+// ---- a composed day: pieces on a bar of 24 hours from 04:00, saved with the relay (day.js, editor.js)
+
+const follows = encodeState({ theme: 'house', position: null, board: decodeState(null).board, tweaks: {} }); // on the clock
+const techno = builtin('techno'), afro = builtin('afro');
+const barNow = () => { const d = new Date(); return (d.getHours() * 60 + d.getMinutes() - 240 + 1440) % 1440; }; // minutes from 04:00
+// A day of two pieces, Techno's Focus then Afro's Party, with its border on the next quarter hour: [its pieces, the minutes to the border].
+function twoPieces() {
+  if (barNow() >= 1440 - 30 || barNow() < 15) mock.timers.tick(45 * 60_000); // clear of the bar's own seam
+  const border = (Math.floor(barNow() / 15) + 1) * 15;
+  return [[{ theme: 'techno', stop: 'focus', len: border }, { theme: 'afro', stop: 'party', len: 1440 - border }], border - barNow()];
+}
+const picks = () => made.slice(made.findLastIndex(e => e.className === 'label' && e.textContent === 'Day')).filter(e => e.className === 'pick');
+const pieceButtons = () => made.filter(e => e.className === 'stop stop--piece').slice(-2); // the day row as last built
+const boards = ws => up(ws).filter(f => f.board);
+
+test('a saved day in the link plays its piece as that theme with the day on that stop; inside a piece the clock sends nothing, over a border one board, and its cross a second deck', async () => {
+  fresh();
+  const [segments, ahead] = twoPieces();
+  book = [{ id: 'd1', name: 'Mine', segments }];
+  crates = [{ theme: 'techno', stop: 'focus', word: 'minimal techno' }, { theme: 'afro', stop: 'party', word: 'afro tech' }, { theme: 'polka', stop: 'focus', word: 'x' }];
+  dayAsks.length = 0;
+  const [ws] = await page(`#s=${follows}&day=d1`);
+  assert.deepEqual(dayAsks, [{ days: '' }]); // a local page asks without a login
+  const [first] = boards(ws);
+  assert.equal(first.control, 'play');
+  assert.equal(first.board.position, stopPosition(techno, 1)); // Focus, exactly
+  assert.equal(decodeState(first.board.s).theme, 'techno'); // the piece's theme, whatever the link's
+  assert.equal(decodeState(first.board.s).position, Math.round(stopPosition(techno, 1))); // the session log reads a built-in board
+  assert.equal(first.s, first.board.s);
+  assert.equal(byId.meta.textContent, 'Mine · Techno · Focus work');
+  assert.equal(byId['clock-stop'].textContent, 'minimal techno'); // the relay's word for the crate
+  assert.deepEqual(pieceButtons().map(b => b.textContent), ['minimal techno', 'afro tech']);
+  assert.match(location.hash, /day=d1/);
+  assert.deepEqual(picks().map(b => [b.textContent, b['aria-pressed']]).slice(0, 2).map(([t]) => t), ['Built-in', 'Mine']);
+  for (let i = 1; i < ahead; i++) { mock.timers.tick(60_000); await settle(); }
+  assert.equal(boards(ws).length, 1); // inside the piece: nothing moves
+  mock.timers.tick(60_000); await settle(); // the border
+  const [, over, ...more] = boards(ws);
+  assert.ok(over && !over.control && !more.length);
+  assert.equal(decodeState(over.board.s).theme, 'afro');
+  assert.equal(over.board.position, stopPosition(afro, 7));
+  assert.equal(byId.meta.textContent, 'Mine · Afro & organic · Party');
+  const before = sockets.length;
+  screen(ws, { cross: true }); // the bpm or the beat left the last play's: the relay's cue
+  await settle();
+  assert.equal(sockets.length, before + 1);
+  const [second] = boards(sockets.at(-1));
+  assert.equal(second.control, 'play');
+  assert.deepEqual(second.board, over.board);
+  mock.timers.tick(60_000); await settle();
+  assert.equal(boards(sockets.at(-1)).length, 1); // and nothing more inside the next piece
+});
+
+test('a press on a piece goes to its start; Built-in leaves the composed day, the link drops it, and the board is the built-in day\'s again', async () => {
+  fresh();
+  const [segments] = twoPieces();
+  book = [{ id: 'd1', name: 'Mine', segments }];
+  const [ws] = await page(`#s=${follows}&day=d1`);
+  pieceButtons()[1].click();
+  await settle();
+  const pressed = boards(ws).at(-1);
+  assert.equal(decodeState(pressed.board.s).theme, 'afro');
+  assert.equal(pressed.board.position, 100);
+  assert.notEqual(decodeState(new URLSearchParams(location.hash.slice(1)).get('s')).position, null); // the lever left the clock
+  picks().find(b => b.textContent === 'Built-in').click();
+  await settle();
+  const back = boards(ws).at(-1);
+  assert.equal(decodeState(back.board.s).theme, 'house'); // the listener's own theme, as the link had it
+  assert.doesNotMatch(location.hash, /day=/);
+  assert.equal(decodeState(back.board.s).position, null); // on the clock again
+  assert.match(byId.meta.textContent, / · \d+$/); // the built-in day's line: theme, stop, position
+});
+
+test('a feeling pushed past the next theme\'s cap waits through that piece and counts again after it', async () => {
+  fresh();
+  const [segments] = twoPieces();
+  book = [{ id: 'd1', name: 'Mine', segments }];
+  const pushed = encodeState({ theme: 'techno', position: null, board: { ...decodeState(null).board, warmth: 80 }, tweaks: {} });
+  const [ws] = await page(`#s=${pushed}&day=d1`);
+  assert.equal(decodeState(boards(ws).at(-1).board.s).board.warmth, 80); // Techno rests at machines: toward hands counts
+  pieceButtons()[1].click();
+  await settle();
+  assert.equal(decodeState(boards(ws).at(-1).board.s).board.warmth, 50); // Afro rests at hands: the push sends nothing
+  pieceButtons()[0].click();
+  await settle();
+  assert.equal(decodeState(boards(ws).at(-1).board.s).board.warmth, 80);
+});
+
+test('the days are asked with the login; a day that names no crate is not listed; a day the link names but the relay does not hold plays the built-in day; off localhost with no login nothing is asked', async () => {
+  fresh('L1');
+  const [segments] = twoPieces();
+  book = [{ id: 'd1', name: 'Mine', segments }, { id: 'd2', name: 'Polka', segments: [{ theme: 'polka', stop: 'focus', len: 1440 }] },
+    { id: 'd3', name: 'Short', segments: [{ theme: 'techno', stop: 'focus', len: 600 }] }];
+  dayAsks.length = 0;
+  const [ws] = await page(`#s=${s}&day=gone`);
+  assert.deepEqual(dayAsks, [{ days: 'L1' }]);
+  assert.deepEqual(picks().map(b => b.textContent), ['Built-in', 'Mine', 'Edit days']);
+  assert.deepEqual(boards(ws)[0].board, { s, position: more, track: 0 }); // the built-in day, as the link has it
+  await offLocal(async () => {
+    fresh();
+    dayAsks.length = 0;
+    await page(`#s=${s}&day=d1`, false);
+    assert.equal(dayAsks.length, 0);
+    assert.deepEqual(picks().map(b => b.textContent), ['Built-in']);
+    assert.ok(made.some(e => e.className === 'days__how' && e.textContent === 'Log in to make your own day.'));
+  });
+  book = [];
+});
+
+test('a relay that refuses the login for the days leaves the page as it is, with the login kept', async () => {
+  fresh('L1');
+  book = null;
+  const [ws] = await page(`#s=${s}&day=d1`);
+  assert.equal(localStorage.relayLogin, 'L1'); // a refused list forgets nothing: the next Play says what the relay thinks
+  assert.deepEqual(boards(ws)[0].board, { s, position: more, track: 0 });
+  assert.deepEqual(picks().map(b => b.textContent), ['Built-in', 'Edit days']);
+  book = [];
+});
+
+test('a carry in the editor ends when its pointer capture ends: the carried copy goes with no pointerup, and a hover carries nothing after it', async () => {
+  fresh();
+  book = [];
+  await page(`#s=${s}`, false);
+  picks().find(b => b.textContent === 'Edit days').click();
+  await settle();
+  const chip = made.find(e => e.className === 'crate'), copies = () => made.filter(e => e.className === 'crate crate--ghost');
+  const down = { button: 0, isPrimary: true, pointerType: 'mouse', pointerId: 1, clientX: 10, clientY: 10 }, far = { clientX: 200, clientY: 300 };
+  let gone = 0;
+  const carry = () => { chip.fire('pointerdown', down); chip.fire('pointermove', far); copies().at(-1).remove = () => { gone++; }; };
+  carry();
+  assert.equal(copies().length, 1);
+  chip.fire('lostpointercapture'); // the browser took the pointer (a context menu, its own drag): no pointerup comes
+  assert.equal(gone, 1);
+  chip.fire('pointermove', far); // the mouse is still over the chip
+  assert.equal(copies().length, 1); // nothing is carried: no new copy
+  carry();
+  chip.fire('pointerup', far);
+  chip.fire('lostpointercapture'); // the release that follows every pointerup: no second end
+  assert.deepEqual([copies().length, gone], [2, 2]);
+  chip.fire('pointerdown', down); // a carry whose end never came at all
+  chip.fire('pointermove', far);
+  copies().at(-1).remove = () => { gone++; };
+  chip.fire('pointerdown', down); // the next press ends it
+  assert.equal(gone, 3);
+  chip.fire('pointercancel');
+});
+
+test('under a composed day the tweak bank is the piece\'s own five: a pulled tweak rides in the board at the piece\'s stop, the bank changes with the piece, and the value waits', async () => {
+  fresh();
+  const [segments] = twoPieces();
+  book = [{ id: 'd1', name: 'Mine', segments }];
+  const [ws] = await page(`#s=${follows}&day=d1`);
+  const { ui, render } = await import('./desk.js');
+  pieceButtons()[0].click(); // Techno's Focus, whatever the clock says
+  await settle();
+  const bank = () => Object.keys(ui.knobs).filter(id => id.includes('.'));
+  assert.deepEqual(bank(), ['focus.deep', 'focus.warm', 'focus.pulse', 'focus.space', 'focus.calls']);
+  assert.equal(byId['tweaks-label'].textContent, 'Tweak Focus work');
+  ui.knobs['focus.deep'].ctl.value = 90; // the listener pulls Deep work
+  render();
+  await settle();
+  mock.timers.tick(300); // the steer's debounce
+  await settle();
+  const pulled = boards(ws).at(-1);
+  assert.equal(decodeState(pulled.board.s).tweaks['focus.deep'], 90);
+  assert.equal(pulled.board.position, stopPosition(techno, 1)); // on the stop exactly: the tweak at its full weight
+  pieceButtons()[1].click(); // Afro's Party
+  await settle();
+  assert.deepEqual(bank(), ['party.peak', 'party.acid', 'party.tribal', 'party.warehouse', 'party.afters']);
+  assert.equal(decodeState(boards(ws).at(-1).board.s).tweaks['focus.deep'], 90); // kept, and silent here: it belongs to another stop
+  pieceButtons()[0].click();
+  await settle();
+  assert.equal(ui.knobs['focus.deep'].ctl.value, 90);
 });

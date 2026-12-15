@@ -16,7 +16,6 @@
 // Every 30 s the relay's ear sends what it heard; the monitor shows it. Nothing steers on it: the closed loop was
 // heard and retired.
 // Every frame up carries `s`, the share string, so the relay logs the desk as it was.
-// Typed days are off: a `d=` link plays the built-in day.
 // A stop is a crate of tracks: Reseed steps `track`, and the next caption of the stop's crate plays on the new
 // deck. The Change strip runs it: OFF, CLICK (its NEXT button only), or a new track every 5 down to 1 minute,
 // counted from Play and from each press; `p=reseed:<seconds>` pins the timer.
@@ -25,11 +24,17 @@
 // A visitor without a login plays without an account: the first frame carries the browser's own random id, the
 // relay gives a short time, and the output panel says before Play how long a listener gets, from the relay's /rules.
 // The page holds no token: `token=` leaves the address at load and is kept nowhere.
+// A listener composes a day (#128, day.js) in the editor (editor.js) and saves it with the relay: pieces on a bar of
+// 24 hours, each a crate of the built-in days. A piece plays as its theme with the day on its stop (`at()`), so the
+// board frame is as before, and the piece brings its skin, its rest caps and its five tweaks. The list of saved days
+// stands under the clock; `day=<id>` in the hash keeps the one that plays.
 import * as player from './player.js';
 import { MASTERING, at as travel } from './mastering.js';
 import { clockPosition, nearestStop, stopPosition, stopTweaks, builtin, tweakIds, restBoard, THEMES, FADERS, IDS, CHANGE, changeNotch, encodeState, decodeState, parseP, formatP } from './board.js';
 import { $, el, applyAssets, buildLever, buildStepped, buildStrips, interacted, lightMeters, mount, reducedMotion, render, say, ui } from './desk.js';
 import { PALETTES, FONTS, skin2 } from './skins2.js';
+import { WHOLE, clean, segmentAt, starts, positionOf, clockAt, hourAt, timeText, stopIndex, key } from './day.js';
+import { buildEditor } from './editor.js';
 
 const STEER_MS = 200, CLOCK_MS = 60_000, STATS_MS = 30_000;
 const hash = () => new URLSearchParams(location.hash.slice(1));
@@ -54,8 +59,24 @@ const loginError = hash().get('login_error');
   if (LOGIN_KEYS.some(k => h.has(k))) { for (const k of LOGIN_KEYS) h.delete(k); history.replaceState(null, '', '#' + h.toString().replace(/%2B/g, '+')); }
 }
 
-const spec = () => builtin(theme);
-const share = () => encodeState({ theme, position: following ? null : position, board, tweaks });
+// A composed day: `custom` is the saved day that plays, null for the built-in day; `saved` the listener's days as
+// the relay gave them; `words` the relay's genre word for each crate (GET /crates), by day.js key.
+let custom = null, saved = [], words = {};
+// The piece of the composed day under the lever, and what plays: its theme, with the day on its stop. The lever's
+// `position` is then a place on the 24 hours, and `at()` the day position the engine gets.
+const piece = () => custom.segments[segmentAt(custom.segments, position)];
+const themeNow = () => custom ? piece().theme : theme;
+const spec = () => builtin(themeNow());
+const at = () => custom ? stopPosition(spec(), stopIndex(piece().stop)) : position;
+const wordOf = c => words[key(c)] ?? `${THEMES[c.theme].label} ${builtin(c.theme).stops[stopIndex(c.stop)].label}`;
+// The listener's own setting of a control as it counts now: a feeling's offset past the theme's cap waits, uncut, for a
+// theme that takes it (a composed day changes the theme by itself).
+const mine = id => FEELINGS.includes(id) ? capped(id, board[id] ?? 50) : board[id] ?? 50;
+const boardNow = () => Object.fromEntries(IDS.map(id => [id, mine(id)]));
+// `share` is the page as the hash keeps it (the lever's own position); `wire` what a frame carries: under a composed
+// day the piece's theme and stop, so the relay and its session log read a board of the built-in day.
+const share = () => encodeState({ theme: themeNow(), position: following ? null : Math.round(position), board: boardNow(), tweaks });
+const wire = () => custom ? encodeState({ theme: themeNow(), position: Math.round(at()), board: boardNow(), tweaks }) : share();
 
 const shared = decodeState(hash().get('s')), { board, tweaks } = shared;
 const p = parseP(hash().get('p'));
@@ -65,7 +86,8 @@ let demo = null; // the DEMO clock: { since: ms of the press, from: ms of the le
 const DEMO_RATE = 3600_000 / CLOCK_MS; // demo time per real time, so a throttled tab's late tick still lands on time
 let tickTimer = 0, tickAt = 0; // the clock poll and when it next fires: the demo's label counts down to it
 // Where the followed clock puts the day: the wall clock, the demo clock, or null once the lever was dragged.
-const followed = () => following ? clockPosition(spec(), new Date()) : demo ? clockPosition(spec(), new Date(demo.from + (Date.now() - demo.since) * DEMO_RATE)) : null;
+const clockOf = date => custom ? clockAt(date) : clockPosition(spec(), date);
+const followed = () => following ? clockOf(new Date()) : demo ? clockOf(new Date(demo.from + (Date.now() - demo.since) * DEMO_RATE)) : null;
 if (following) position = followed();
 let track = 0; // which track of the stop's crate plays: Reseed steps it, a `p=track` pin wins (compose.js, on the relay)
 let screen = null, screenAt = null; // the relay's last screen frame, and the desk it arrived on (`desk()`)
@@ -84,13 +106,15 @@ let changedAt = 0; // ms of Play or the last Reseed: the Change timer counts fro
 // The day's own board and the board the model hears, from the last screen. Before the first one the day stands at 50,
 // so the caps stand at the listener's own offsets. While the desk has moved since that screen (a drag in flight), the
 // cap adds the listener's offset to the screen's day, as the engine does, so it follows the hand until the next screen.
-const desk = () => JSON.stringify([share(), position]); // what the board heard depends on
+const desk = () => JSON.stringify([wire(), at()]); // what the board heard depends on
+const heardKey = () => keyOf({ s: wire(), position: at(), track, p: formatP(p) }); // the board the page would send now
 const day = () => screen?.day ?? restBoard();
 const heard = () => screen && screenAt === desk() ? screen.heard
-  : Object.fromEntries(IDS.map(id => [id, Math.max(0, Math.min(100, Math.round(day()[id] + (board[id] ?? 50) - 50)))]));
+  : Object.fromEntries(IDS.map(id => [id, Math.max(0, Math.min(100, Math.round(day()[id] + mine(id) - 50)))]));
 
 // The hour a day position stands for: clockPosition inverted, linear between the stops' hours.
 function hourOf(position) {
+  if (custom) return hourAt(position);
   const stops = spec().stops, t = Math.max(0, Math.min(100, position)) / stopPosition(spec(), 1), i = Math.min(Math.floor(t), stops.length - 2);
   return stops[i].at + (t - i) * (stops[i + 1].at - stops[i].at);
 }
@@ -127,10 +151,8 @@ const POLES = {
 // The end a theme's tracks sit at (`rest`): a move toward it sends nothing, so the strip does not take one. The cap
 // stands where the day alone puts the feeling; the strip hatches what lies past it. The screen says it, the labels
 // before the first one.
-const restOf = id => (screen && screenTheme === theme ? screen.rest : spec().theme.rest)[id];
-const capped = (id, b) => restOf(id) === 'low' ? Math.max(50, b) : restOf(id) === 'high' ? Math.min(50, b) : b;
-const capBoard = () => { for (const id of FEELINGS) board[id] = capped(id, board[id]); }; // a link or a theme change may hold an offset past the cap
-capBoard();
+const restOf = id => (screen && screenTheme === themeNow() ? screen.rest : spec().theme.rest)[id];
+const capped = (id, b) => restOf(id) === 'low' ? Math.max(50, b) : restOf(id) === 'high' ? Math.min(50, b) : b; // a link or a theme change may hold an offset past the cap: `mine`
 const data = { faders: SHOWN.map(id => ({ id, label: FADERS[id].label, group: FADERS[id].kind === 'feeling' ? 'audio' : 'character', ticks: TICKS[id] ?? [], ...(STEP[id] && { step: STEP[id] }) })), packs: PALETTES };
 const state = { faders: Object.fromEntries(FEELINGS.map(id => [id, bound(() => heard()[id], v => { board[id] = capped(id, Math.max(0, Math.min(100, 50 + v - day()[id]))); })])), knobs: {}, switches: {}, selectors: {}, lyrics: [], underground: { value: 0 } };
 // The exact bank's caps stand on the listener's own setting. Tempo's is the offset in whole steps, -3 to +3 at 0 to 100,
@@ -147,27 +169,30 @@ for (const id of SHOWN) ui.faders[id].strip.querySelector('.fader').append( // t
 const voices = buildVoices();
 const nextButton = el('button', { class: 'onoff go', id: 'reseed', type: 'button', title: 'A new track now: same board, a new take cross-fades in.', text: 'NEXT' });
 ui.faders.change.strip.querySelector('.strip__head').append(nextButton);
-buildStepped('theme', 'Theme', Object.entries(THEMES).map(([v, t]) => ({ v, t: t.label })), () => theme, v => { theme = v; capBoard(); });
+// The Theme selector shows the theme that plays. A choice there is a built-in day: it leaves a composed one.
+buildStepped('theme', 'Theme', Object.entries(THEMES).map(([v, t]) => ({ v, t: t.label })), () => themeNow(), v => { theme = v; if (custom) setDay(null); });
 buildVolume();
 let leftAt = null; // ms when the login's time runs out, by this page's clock: from the relay's last `left` frame
 const login = buildLogin();
 drawLogin();
 readRules();
-const [clockButton, demoButton, dayName] = buildDay();
-const stops = spec().stops.map((s, i) => {
-  const b = el('button', { class: 'stop', type: 'button', text: s.label, ...(s.hint && { title: s.hint }) });
-  b.style.setProperty('--v', stopPosition(spec(), i));
-  b.addEventListener('click', () => { position = Math.round(stopPosition(spec(), i)); following = false; demo = null; interacted(); render(); commit(); });
-  $('stops').append(b);
-  return b;
+let clockButton, demoButton, dayName, dayLever, stops; // the day row, built again when the day changes (setDay)
+buildDay();
+const editor = buildEditor({
+  save: day => player.days({ save: day }),
+  drop: id => player.days({ remove: id }),
+  changed: list => { adopt(list); return saved; },
+  close: () => { delete $('console').dataset.view; $('days').querySelector('button:last-of-type')?.focus(); }, // back on Edit days
 });
+drawDays();
+readDays();
 $('play').addEventListener('click', play);
 $('stop').addEventListener('click', () => {
   if (player.leave()) { playing = false; lamping = null; return lamp('stopped'); } // in line: the socket closes, nothing reconnects
-  if (player.isOpen()) { player.send({ s: share(), control: 'stop' }); playing = false; lamping = null; }
+  if (player.isOpen()) { player.send({ s: wire(), control: 'stop' }); playing = false; lamping = null; }
 });
 // A listener's verdict with the desk as it was: labelled ground truth for the judges. The lamp line goes with the next chunk.
-$('bad').addEventListener('click', () => { if (!player.isOpen()) return; player.send({ s: share(), mark: 'bad' }); lamp('noted: sounds bad'); });
+$('bad').addEventListener('click', () => { if (!player.isOpen()) return; player.send({ s: wire(), mark: 'bad' }); lamp('noted: sounds bad'); });
 // Same board, the next track of the crate, a new take, on a second deck cross-faded in. A word without a crate plays
 // its one sound again. A fresh Lyria session rolls its own seed, so only a pinned `p=seed` needs a new one
 //.
@@ -186,7 +211,6 @@ function changeTick() {
   if (playing && every && Date.now() - changedAt >= every * 1000) reseed();
   drawChange();
 }
-if (hash().has('d')) lamp('typed days are off: the built-in day plays');
 if (loginError !== null) lamp(loginError === 'denied' ? 'login cancelled' : 'login failed');
 // Once a minute the day follows its clock: a notch now and then on the wall clock, an hour a tick in the demo, so Lyria plays a full minute between steers.
 // A DEMO press restarts the minute, so its first move is a full hour, a full minute later.
@@ -197,9 +221,10 @@ function arm() {
     tickAt = Date.now() + CLOCK_MS;
     const next = followed();
     if (next === null || next === position) return;
+    const was = heardKey();
     position = next;
     render();
-    commit();
+    if (!custom || was !== heardKey()) commit(); // inside a piece of a composed day nothing moves: no board
   }, CLOCK_MS);
 }
 arm();
@@ -212,7 +237,7 @@ setInterval(() => {
   drawLogin();
 }, 500);
 // Audio health to the session log: player.send, not send(), which would redraw the monitor.
-setInterval(() => { if (playing && player.isOpen()) player.send({ s: share(), stats: player.status() }); }, STATS_MS);
+setInterval(() => { if (playing && player.isOpen()) player.send({ s: wire(), stats: player.status() }); }, STATS_MS);
 $('lamp').style.setProperty('--fade', `${player.FADE}s`);
 render();
 commit();
@@ -289,9 +314,14 @@ function buildVolume() {
 // Both buttons sit in the lever head but neither is the lever's engage button, which desk.js would relabel ON/OFF
 // every frame. Either one pressed again stops the day where it is. In the demo the lever's name counts down to the
 // next move.
+// Under a composed day the lever spans its 24 hours, with a detent on each border, and the names under it are
+// the pieces: each as wide as its time, in its theme's colour; a press goes to its start.
 function buildDay() {
+  dayLever?.remove();
+  delete ui.knobs.day;
   const ctl = bound(() => position, v => { position = v; following = false; demo = null; });
-  const wrap = el('div', { class: 'lever' });
+  const wrap = dayLever = el('div', { class: 'lever' });
+  const go = to => { position = to; following = false; demo = null; interacted(); render(); commit(); };
   const clock = el('button', { class: 'onoff clock', type: 'button', 'aria-label': 'Follow the clock', text: 'CLOCK' });
   clock.addEventListener('click', () => { following = !following; demo = null; if (following) position = followed(); interacted(); render(); commit(); });
   const demoBtn = el('button', { class: 'onoff clock', type: 'button', 'aria-label': 'Run the day fast: an hour every 60 seconds', title: 'Run the day fast from now; an hour becomes 60 seconds.', text: 'DEMO' });
@@ -301,13 +331,87 @@ function buildDay() {
     if (demo) arm();
     interacted(); render(); commit();
   });
-  const near = () => spec().stops[nearestStop(spec(), position)].label;
-  ui.knobs.day = buildLever({ id: 'day', label: 'Day', min: 0, max: 100, step: 1, detents: spec().stops.map((_, i) => stopPosition(spec(), i)) }, ctl, wrap, null,
+  const near = () => custom ? wordOf(piece()) : spec().stops[nearestStop(spec(), position)].label;
+  const marks = custom ? starts(custom.segments).map(m => m / WHOLE * 100) : spec().stops.map((_, i) => stopPosition(spec(), i));
+  ui.knobs.day = buildLever({ id: 'day', label: 'Day', min: 0, max: 100, step: 1, detents: marks }, ctl, wrap, null,
     () => `Day: ${near()}, ${clockText(hourOf(position))}${following ? ', following the clock' : demo ? ', demo' : ''}`,
-    () => `${near()} ${position}`);
+    () => `${near()} ${Math.round(position)}`);
   wrap.querySelector('.lever__head').prepend(clock, demoBtn);
   $('day').prepend(wrap);
-  return [clock, demoBtn, wrap.querySelector('.lever__name')];
+  stops = custom ? custom.segments.map((c, i) => {
+    const from = starts(custom.segments)[i];
+    const b = el('button', { class: 'stop stop--piece', type: 'button', text: wordOf(c), title: `${wordOf(c)}, from ${timeText(from)}` });
+    for (const [k, v] of [['--v', marks[i]], ['--w', c.len / WHOLE * 100], ['--c', PALETTES[c.theme].accent]]) b.style.setProperty(k, v);
+    b.addEventListener('click', () => go(positionOf(from)));
+    return b;
+  }) : spec().stops.map((s, i) => {
+    const b = el('button', { class: 'stop', type: 'button', text: s.label, ...(s.hint && { title: s.hint }) });
+    b.style.setProperty('--v', marks[i]);
+    b.addEventListener('click', () => go(Math.round(marks[i])));
+    return b;
+  });
+  $('stops').replaceChildren(...stops);
+  [clockButton, demoButton, dayName] = [clock, demoBtn, wrap.querySelector('.lever__name')];
+}
+
+// The day that plays: a saved one, or the built-in day (null). It starts on the clock; `keep` leaves the lever where it
+// is (a reload on its link, a save of the day that plays).
+function setDay(day, keep = false) {
+  custom = day;
+  if (!keep) { following = true; demo = null; }
+  if (following) position = followed();
+  writeHash('day', day ? day.id : null);
+  buildDay();
+  drawDays();
+}
+function playDay(day) { setDay(day); interacted(); render(); commit(); }
+
+// The relay's list of the listener's days: each one read as untrusted (day.js clean), and the day that plays follows
+// its saved self, or is the built-in day again when it is gone.
+function adopt(list) {
+  saved = (Array.isArray(list) ? list : []).map(clean).filter(Boolean);
+  if (custom) {
+    const now = saved.find(d => d.id === custom.id);
+    setDay(now ?? null, Boolean(now));
+    render(); commit();
+  }
+  drawDays();
+}
+
+// The saved days under the clock: the built-in day, each saved day, and the way into the editor. A listener the
+// relay keeps no days for (no login, off localhost) reads how to get there.
+function drawDays() {
+  const pick = (text, fn, on) => { const b = el('button', { class: 'pick', type: 'button', text, ...(on !== undefined && { 'aria-pressed': String(on) }) }); b.addEventListener('click', fn); return b; };
+  $('days').replaceChildren(el('span', { class: 'label', text: 'Day' }), pick('Built-in', () => playDay(null), !custom),
+    ...saved.map(d => pick(d.name, () => playDay(d), custom?.id === d.id)),
+    player.keepsDays() ? pick('Edit days', openEditor) : el('span', { class: 'days__how', text: 'Log in to make your own day.' }));
+}
+
+// At load, and when the editor opens: the listener's days, and with a day to show the relay's names for the crates.
+// A `day=` in the hash that names one of them plays, with the lever where the link has it.
+async function readDays() {
+  if (!player.keepsDays()) return;
+  try { adopt((await player.days()).days); } catch { return false; } // no relay, or a login it does not know: the list stays
+  if (saved.length) readWords();
+  const wanted = hash().get('day'), found = !custom && saved.find(d => d.id === wanted);
+  if (found) { setDay(found, true); render(); commit(); }
+  return true;
+}
+let wording = null;
+function readWords() {
+  return wording ??= fetch(`${player.RELAY.replace(/^ws/, 'http')}/crates`, { credentials: 'omit' })
+    .then(res => res.ok ? res.json() : Promise.reject(new Error('no crates')))
+    .then(({ crates }) => {
+      words = Object.fromEntries(crates.filter(c => typeof c?.word === 'string' && clean({ id: '', name: '', segments: [{ ...c, len: WHOLE }] })).map(c => [key(c), c.word]));
+      if (custom) { buildDay(); render(); }
+    })
+    .catch(() => { wording = null; }); // the pieces keep their theme and stop for a name; the next ask tries again
+}
+async function openEditor() {
+  const [listed] = await Promise.all([readDays(), readWords()]);
+  if (listed === false) return lamp(localStorage.relayLogin ? 'no relay for your days, try again' : 'log in to make your own day');
+  editor.open(saved, words, custom?.id);
+  $('console').dataset.view = 'edit';
 }
 
 // The login control, in the brand row: "Log in with GitHub" and "Log in with Google", or the name, the time left while
@@ -351,6 +455,7 @@ function logOut() {
   leftAt = null;
   if (!player.isOpen()) playing = false;
   drawLogin();
+  adopt([]); // the days were the login's
   lamp('logged out');
 }
 
@@ -366,6 +471,7 @@ async function deleteAccount(confirmed = false) {
   lamp('deleting the account');
   const said = await done;
   drawLogin();
+  if (!localStorage.relayLogin) adopt([]);
   lamp(said === 'deleted' ? 'account deleted' : said === 'gone' ? 'logged out, log in again' : 'not deleted, try again');
 }
 
@@ -444,8 +550,8 @@ async function play() {
 // The board: the share string, where the day stands, the crate's track and the link's pins, `seed` a fresh one
 // for NEXT under a pinned seed. No prompts and no config leave the page. `control` play starts a deck.
 function send(control = null, via = player.send, seed = undefined) {
-  const s = share(), pins = formatP({ ...p, ...(seed !== undefined && { seed }) });
-  const frame = { s, board: { s, position, track, ...(pins && { p: pins }) }, ...(control && { control }) };
+  const s = wire(), pins = formatP({ ...p, ...(seed !== undefined && { seed }) });
+  const frame = { s, board: { s, position: at(), track, ...(pins && { p: pins }) }, ...(control && { control }) };
   lastSent = keyOf(frame.board);
   releaseKey = null;
   filtered = null;
@@ -494,7 +600,6 @@ function onScreen(sc) {
   screenTheme = decodeState(sc.board.s).theme;
   screenAt = JSON.stringify([sc.board.s, sc.board.position]);
   if (key === lastSent && lamping === 'screen') lamping = 'chunk';
-  capBoard();
   render();
   if (sc.cross && key === releaseKey && playing && player.isOpen()) send('play', player.cross);
 }
@@ -512,13 +617,13 @@ function lamp(text) {
 // Every frame, after desk.js has drawn the controls: the tweaks of the nearest stop, the strip LCDs and meters,
 // the day readouts, the genre word, then, while the socket is open, a debounced live steer.
 function renderPage() {
-  const i = nearestStop(spec(), position), d = day(), h = heard();
+  const i = nearestStop(spec(), at()), d = day(), h = heard();
   if (`${spec().id}:${i}` !== shown) { showTweaks(i); return render(); } // new levers: draw them too
   const key = JSON.stringify(d);
   if (key !== lastDay && lastDay) { document.documentElement.classList.add('settling'); clearTimeout(glideTimer); glideTimer = setTimeout(() => document.documentElement.classList.remove('settling'), 200); }
   lastDay = key;
   for (const id of FEELINGS) { // the LCD shows what the model hears, a struck offset when the fader is off the day
-    const off = board[id] - 50, { strip, value } = ui.faders[id];
+    const off = mine(id) - 50, { strip, value } = ui.faders[id];
     value.replaceChildren(...(off ? [el('s', { text: signed(off) })] : []), String(h[id]));
     if (restOf(id)) strip.dataset.rest = restOf(id); else delete strip.dataset.rest; // style.css .capzone, the struck end
     strip.style.setProperty('--floor', d[id]);
@@ -534,11 +639,12 @@ function renderPage() {
   if (p.space === undefined) player.space(h.space);
   clockButton.setAttribute('aria-pressed', String(following));
   demoButton.setAttribute('aria-pressed', String(demo !== null));
-  stops.forEach((b, j) => b.setAttribute('aria-current', String(j === i)));
+  const cur = custom ? segmentAt(custom.segments, position) : i;
+  stops.forEach((b, j) => b.setAttribute('aria-current', String(j === cur)));
   $('clock-time').textContent = clockText(hourOf(position));
-  $('clock-stop').textContent = spec().stops[i].label;
+  $('clock-stop').textContent = custom ? wordOf(piece()) : spec().stops[i].label;
   $('style').textContent = screen?.style ?? '';
-  $('meta').textContent = `${spec().label} · ${spec().stops[i].label} · ${position}`;
+  $('meta').textContent = custom ? `${custom.name} · ${spec().label} · ${spec().stops[i].label}` : `${spec().label} · ${spec().stops[i].label} · ${position}`;
   player.volume(ui.knobs.volume.ctl.value / 100);
   if (!player.isOpen()) return;
   clearTimeout(steerTimer);
@@ -548,14 +654,14 @@ function renderPage() {
 // The live steer: a board at most every STEER_MS while a drag goes on. A render that moves nothing on the board (the
 // volume, a screen drawn) sends nothing; the relay skips a board that moves nothing the model hears.
 function steer() {
-  if (lastSent === keyOf({ s: share(), position, track, p: formatP(p) })) return;
+  if (lastSent === heardKey()) return;
   send();
 }
 
 // On release, a clock step or a click: the share link, the skin, and while the socket is open one board, whose screen
 // says whether it needs a second deck (onScreen).
 function commit() {
-  const stop = nearestStop(spec(), position), skin = spec().skin;
+  const stop = nearestStop(spec(), at()), skin = spec().skin;
   if (`${skin}:${stop}` !== skinned) {
     skinned = `${skin}:${stop}`;
     const apply = () => applyAssets(skin, PALETTES[skin], skin2(skin, stop));

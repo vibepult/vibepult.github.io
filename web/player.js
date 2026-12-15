@@ -206,6 +206,23 @@ export function deleteAccount() {
   });
 }
 
+// The listener's saved days: a new socket's only frame asks the relay for them, with a save or a remove beside
+// it (`more`: { save: { id?, name, segments } } or { remove: id }); the relay answers one frame and closes. No deck,
+// no audio, no listening time. A local page asks without a login: the dev relay keeps the days of "dev".
+// Resolves with the relay's answer, { days, saved? }; rejects with the close code in `e.code`: 4401 no login or one the
+// relay does not know, 4400 a day the relay refuses, 4404 a day that is not this account's, 1006 no relay.
+export const keepsDays = () => Boolean(localStorage.relayLogin) || local();
+export function days(more = {}) {
+  if (!keepsDays()) return Promise.reject(Object.assign(new Error("no login"), { code: 4401 }));
+  return new Promise((ok, fail) => {
+    const ws = new WebSocket(RELAY);
+    let got = null;
+    ws.onopen = () => ws.send(JSON.stringify({ days: localStorage.relayLogin ?? "", ...more }));
+    ws.onmessage = (ev) => { if (typeof ev.data === "string") got = JSON.parse(ev.data); };
+    ws.onclose = ({ code, reason }) => (Array.isArray(got?.days) ? ok(got) : fail(Object.assign(new Error(reason || "relay closed"), { code })));
+  });
+}
+
 // The relay went away mid-play (the Fly machine restarted, the network blinked): open a new deck after the backoff
 // and replay the last board (v2, #133), or prompts and config, with play. Audio already scheduled on the old deck
 // plays out meanwhile. Stops on STOP, on a 4401 or cap refusal, on time used up, or when cross() opened a deck in
